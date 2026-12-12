@@ -1,0 +1,8 @@
+/bin/evapipe-kmers
+/bin/evapipe-pairfit.so
+/src/*.so
+/dist/
+/build/
+__pycache__/
+*.pyc
+/bin/evapipe-confirm

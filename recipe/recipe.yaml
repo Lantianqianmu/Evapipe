@@ -1,0 +1,34 @@
+package:
+  name: evapipe
+  version: 0.6.0
+source:
+  path: ..
+  use_gitignore: true
+build:
+  number: 0
+  script:
+    file: build.sh
+requirements:
+  build:
+    - ${{ compiler('cxx') }}
+  host:
+    - zlib
+  run:
+    - python >=3.11
+    - libzlib
+tests:
+  - script:
+      - test "$(evapipe --version)" = "evapipe 0.6.0"
+      - evapipe genotype --help
+      - evapipe index --help
+      - test -x "$PREFIX/share/evapipe/bin/evapipe-kmers"
+      - test -s "$PREFIX/share/evapipe/bin/evapipe-pairfit.so"
+      - test -x "$PREFIX/share/evapipe/bin/evapipe-confirm"
+      - test -s "$PREFIX/share/evapipe/bin/exon_fit.py"
+      - test -s "$PREFIX/share/evapipe/bin/fragment_fit.py"
+      - test -s "$PREFIX/share/evapipe/bin/evapipe_output.py"
+      - test -s "$PREFIX/share/evapipe/bin/evapipe_reference.py"
+about:
+  summary: Competitive paired-fragment HLA genotyping with joint DRB3/4/5 inference
+  license: MIT
+  license_file: LICENSE

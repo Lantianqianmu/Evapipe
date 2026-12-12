@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Fit diploid exon profiles and jointly select accessory DRB genotypes."""
+
+import argparse
+import csv
+import ctypes
+import gzip
+import json
+import math
+import re
+import sys
+from array import array
+from collections import Counter
+from pathlib import Path
+from statistics import median
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fragment_fit import refine_calls, unique_support
+from exon_fit import recover
+
+ACCESSORY = ("DRB3", "DRB4", "DRB5")
+LINK = {
+    **dict.fromkeys(("03", "11", "12", "13", "14"), "DRB3"),
+    **dict.fromkeys(("04", "07", "09"), "DRB4"),
+    **dict.fromkeys(("15", "16"), "DRB5"),
+}
+
+
+def allele_key(label):
+    return tuple(int(n) for n in re.findall(r"\d+", label)), label
+
+
+def models(path):
+    with gzip.open(path, "rt") as inp:
+        gene, windows, rows = None, [], []
+        for line in inp:
+            name, raw = line.rstrip().split("\t")
+            if name.startswith("@"):
+                if gene:
+                    yield gene, windows, rows
+                gene = name[1:]
+                windows = raw.split()
+                rows = []
+            else:
+                rows.append((name, tuple(map(int, raw.split()))))
+        if gene:
+            yield gene, windows, rows
+
+
+def fit(gene, windows, rows, counts, valid, catalog, phase, sensitive=False):
+    sites = []
+    depths = []
+    blocks = set()
+    block_depth = {}
+    labels = []
+    measured = []
+    for i, col in enumerate(zip(*(row for name, row in rows))):
+        values = set(col) - {0}
+        approved = values & valid
+        # In heavily shared windows, unique rare variants cannot establish
+        # that a different, common paralog-shared allele is absent.
+        if not approved or sum(v in approved for v in col) < 0.6 * sum(
+            v != 0 for v in col
+        ):
+            continue
+        total = sum(counts[v] for v in approved)
+        depths.append(total)
+        exon, pos = map(int, windows[i].split("."))
+        region = (exon, pos // 25)
+        block_depth[region] = max(total, block_depth.get(region, 0))
+        if total < 2:
+            continue
+        blocks.add((exon, pos // 25))
+        if len(values) > 1:
+            sites.append(
+                (
+                    i,
+                    {v: counts[v] / total for v in approved if counts[v]},
+                    min(1, total / 15),
+                )
+            )
+            labels.append(windows[i])
+            measured.append(total)
+    typical = max(1, median(depths)) if depths else 1
+    sites = [
+        (i, frac, weight * min(1, math.sqrt(depth / typical)))
+        for (i, frac, weight), depth in zip(sites, measured)
+    ]
+    phase_sites = []
+    for (i, j), observations in phase.items():
+        total = sum(observations.values())
+        ordered = sorted(observations.values(), reverse=True)
+        if total >= 8 and len(ordered) >= 2 and ordered[1] >= max(2, 0.05 * total):
+            diversity = 1 - sum((n / total) ** 2 for n in ordered)
+            phase_sites.append((min(total, 50) * diversity, i, j, observations, total))
+    # Bound the effect of correlated fragments from the same amplicon.
+    selected = []
+    used = Counter()
+    for _, i, j, obs, total in sorted(phase_sites, key=lambda r: (-r[0], r[1], r[2])):
+        if used[i] >= 2 or used[j] >= 2:
+            continue
+        selected.append(
+            ((i, j), {pair: n / total for pair, n in obs.items()}, min(1, total / 20))
+        )
+        used[i] += 1
+        used[j] += 1
+        if len(selected) >= 16:
+            break
+    phase_scale = min(1.0, 0.25 * sum(s[2] for s in sites) / max(1, len(selected)))
+    for pair, frac, weight in selected:
+        sites.append((pair, frac, phase_scale * weight))
+        labels.append(windows[pair[0]])
+    info = dict(
+        gene=gene,
+        depth=round(median(depths), 2) if depths else 0,
+        peak=max(depths, default=0),
+        blocks=len(blocks),
+        informative_windows=len(sites) - len(selected),
+        phase_pairs=len(selected),
+    )
+    coverage = sorted(block_depth.values())
+    info.update(
+        single=[],
+        double=[],
+        alternatives=[],
+        gain=0,
+        second_blocks=0,
+        minor_fraction=0,
+        upper_quartile_depth=coverage[(len(coverage) - 1) * 3 // 4] if coverage else 0,
+    )
+    info.update(single_score=0.0, double_score=0.0)
+    if len(blocks) < 3 or not sites:
+        if len(blocks) >= 3 and len({name for name, row in rows}) == 1:
+            name = rows[0][0]
+            info.update(
+                single=[name],
+                double=[name],
+                alternatives=[[name]],
+                single_score=100.0,
+                double_score=100.0,
+            )
+        return info
+    profiles = {}
+    for name, row in rows:
+        pat = tuple(
+            row[i]
+            if isinstance(i, int)
+            else ((row[i[0]] << 32) | row[i[1]] if row[i[0]] and row[i[1]] else 0)
+            for i, _, _ in sites
+        )
+        profiles.setdefault(pat, []).append(name)
+    pats = list(profiles)
+    # Opportunity weights cap the influence of high-depth PCR-amplified exons.
+    # A measured zero has no support. Unknown sequence receives no affirmative evidence.
+    scale = math.sqrt if sensitive else float
+    votes = [
+        tuple(scale(frac.get(v, 0)) * weight for v, (_, frac, weight) in zip(p, sites))
+        for p in pats
+    ]
+    singles = [sum(s) for s in votes]
+
+    # Catalog multiplicity is a weak prior for recurrent haplotypes, never read support.
+    def name_order(name):
+        return -catalog.get(name, 0), allele_key(name)
+
+    prior = [
+        math.log1p(max(catalog.get(name, 0) for name in profiles[p])) for p in pats
+    ]
+    native = ctypes.CDLL(str(Path(__file__).with_name("evapipe-pairfit.so")))
+    n_patterns = len(pats)
+    n_sites = len(sites)
+    flat_patterns = array("Q", (value for pat in pats for value in pat))
+    flat_votes = array("d", (value for row in votes for value in row))
+    native_prior = array("d", prior)
+    def rank(i):
+        return (-(5 * singles[i] + 2 * prior[i]),
+                allele_key(min(profiles[pats[i]], key=allele_key)), pats[i])
+
+    top = sorted(range(n_patterns), key=rank)
+    order = (ctypes.c_size_t * n_patterns)(*top)
+    best = (ctypes.c_size_t * 2)()
+    search = native.evapipe_best_pair
+    search.argtypes = [
+        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    search.restype = ctypes.c_double
+    score = search(
+        n_patterns, n_sites, flat_patterns.buffer_info()[0],
+        flat_votes.buffer_info()[0], native_prior.buffer_info()[0],
+        0.65 if sensitive else 0.04, order, best,
+    )
+    a, b = best
+
+    def names(i):
+        return sorted(set(profiles[pats[i]]), key=name_order)
+
+    # The representative is explicit; the accompanying alternatives carry the
+    # resolution ambiguity and never consume additional chromosome slots.
+    sa, sb = names(a), names(b)
+    info["single"] = names(top[0])
+    distinct = []
+    supports = [0, 0]
+    for idx, (x, y, u, v) in enumerate(zip(votes[a], votes[b], pats[a], pats[b])):
+        if u and v and u != v:
+            supports[0] += x
+            supports[1] += y
+            if min(x, y) > 0.035:
+                ex, pos = map(int, labels[idx].split("."))
+                distinct.append((ex, pos // 25))
+    gain = score - prior[a] - prior[b] - 5 * singles[top[0]]
+    info.update(
+        double=[sa[0], sb[0]],
+        alternatives=[sa, sb],
+        gain=round(gain, 4),
+        minor_fraction=round(min(supports) / max(0.00001, sum(supports)), 4),
+        second_blocks=len(set(distinct)),
+    )
+    if a == b or gain < 0.45 or not distinct:
+        info.update(double=[info["single"][0]], alternatives=[info["single"]])
+    total_vote = sum(w for _, _, w in sites)
+    info["single_score"] = round(100 * singles[top[0]] / total_vote, 3)
+    info["double_score"] = (
+        round(
+            100
+            * sum(
+                x if u == v else x + y
+                for x, y, u, v in zip(votes[a], votes[b], pats[a], pats[b])
+            )
+            / total_vote,
+            3,
+        )
+        if len(info["double"]) == 2
+        else info["single_score"]
+    )
+    if not sensitive:
+        lookup = {}
+        for i, pat in enumerate(pats):
+            for n in profiles[pat]:
+                lookup.setdefault(n, []).append(i)
+
+        def evaluate(chosen):
+            strongest = -1
+            groups = None
+            for p in lookup[chosen[0]]:
+                for q in lookup[chosen[-1]] if len(chosen) == 2 else [p]:
+                    explained = sum(
+                        x if u == v else x + y
+                        for x, y, u, v in zip(votes[p], votes[q], pats[p], pats[q])
+                    )
+                    if explained > strongest:
+                        strongest = explained
+                        groups = (
+                            [names(p)] if len(chosen) == 1 else [names(p), names(q)]
+                        )
+            return round(100 * strongest / total_vote, 3), groups
+
+        info["evaluate"] = evaluate
+    return info
+
+
+def accessory(results):
+    dr = results.get("DRB1", {"double": [], "depth": 0})
+    candidates = []
+    for g in ACCESSORY:
+        if g not in results:
+            continue
+        r = results[g]
+        if not r["single"] or r["blocks"] < 3 or r["peak"] < 4:
+            continue
+        # Depth uses all eligible windows, including zeros. Capture dropout
+        # may suppress a whole exon; a minimum breadth gate remains necessary.
+        evidence = max(r["depth"], r["upper_quartile_depth"])
+        if evidence < max(2, 0.012 * dr["depth"]):
+            continue
+        candidates.append((evidence, g))
+    candidates.sort(reverse=True)
+    calls = []
+    flags = []
+    if len(candidates) > 2:
+        flags.append("EXCESS_ACCESSORY_LOCUS_SUPPORT")
+        if candidates[2][0] >= 0.5 * candidates[1][0]:
+            return [], flags + ["UNRESOLVED_ACCESSORY_MIXTURE"]
+        candidates = candidates[:2]
+    for evidence, g in candidates:
+        r = results[g]
+        if (
+            len(candidates) == 1
+            and len(r["double"]) == 2
+            and r["minor_fraction"] >= 0.08
+            and r["second_blocks"] >= 1
+        ):
+            calls.extend(r["double"])
+        else:
+            calls.append(r["single"][0])
+    if not calls:
+        flags.append("ACCESSORY_ABSENT_OR_UNRESOLVED")
+    return calls, flags
+
+
+def linkage_flags(drb1, accessory_calls):
+    families = [a.split("*")[1].split(":")[0] for a in drb1]
+    if not families or any(
+        f not in LINK and f not in {"01", "08", "10"} for f in families
+    ):
+        return {}
+    expected = Counter(LINK[f] for f in families if f in LINK)
+    flags = {}
+    for gene, observed in accessory_calls.items():
+        if observed and not expected[gene]:
+            flags[gene] = "UNEXPECTED_LINKAGE_" + gene
+        elif not observed and expected[gene]:
+            flags[gene] = "EXPECTED_LINKAGE_UNOBSERVED_" + gene
+        elif len(families) == 2 and len(observed) > expected[gene]:
+            flags[gene] = "UNEXPECTED_LINKAGE_COPY_COUNT_" + gene
+    return flags
+
+
+def run(index, files, out, sample, genes):
+    counts, metrics, links = Counter(), Counter(), Counter()
+    has_signatures = False
+    for f in files:
+        with Path(f).open() as src:
+            for line in src:
+                if line.startswith("%"):
+                    has_signatures = True
+                    continue
+                key, v = line.split()
+                if key.startswith("#"):
+                    metrics[key[1:]] += int(v)
+                elif key.startswith("@"):
+                    a, b = map(int, key[1:].split(","))
+                    links[a, b] += int(v)
+                else:
+                    counts[int(key)] += int(v)
+    with (index / "markers.tsv").open() as src:
+        owner = {int(v): g for _, g, v, _ in (line.split() for line in src)}
+    valid = set(owner)
+    with (index / "phase.tsv").open() as f:
+        position = {int(k): int(v) for k, v in (line.split() for line in f)}
+    phase = {}
+    for (a, b), n in links.items():
+        group = phase.setdefault(owner[a], {})
+        key = position[a], position[b]
+        group.setdefault(key, {})[(a << 32) | b] = n
+    with (index / "catalog.tsv").open() as src:
+        catalog = {a: int(n) for a, n in (line.split() for line in src)}
+    needed = set(genes)
+    if needed.intersection(ACCESSORY):
+        needed.update((*ACCESSORY, "DRB1"))
+    panel = {g: (w, rows) for g, w, rows in models(index / "profiles.tsv.gz")}
+    # Related loci remain competitors even in single-gene reporting mode.
+    if has_signatures:
+        needed.update(panel)
+
+    def estimate(sensitive):
+        return {
+            g: fit(g, w, rows, counts, valid, catalog, phase.get(g, {}), sensitive)
+            for g, (w, rows) in panel.items()
+            if g in needed
+        }
+
+    results = estimate(False)
+    extra, flags = accessory(results) if needed.intersection(ACCESSORY) else ([], [])
+    primary = {
+        g: (
+            [n for n in extra if n.startswith(g + "*")]
+            if g in ACCESSORY
+            else r["double"]
+        )
+        for g, r in results.items()
+    }
+    (out / "fragment_evidence.tsv").write_text(
+        "gene\tallele_a\tallele_b\tfixed_partner\tfragments_a\tfragments_b\tuninformative\n"
+    )
+    refinements, ambiguities = {}, {}
+    if has_signatures:
+        sensitive = estimate(True)
+        refinements, ambiguities = refine_calls(
+            index, panel, primary, sensitive, counts, catalog, files, out, metrics
+        )
+    exon_calls = {}
+    if has_signatures and needed.intersection(ACCESSORY):
+        exon_calls = recover(index, panel, counts, files, catalog)
+    if exon_calls:
+        with (out / "fragment_evidence.tsv").open("a") as evidence:
+            for g, entry in exon_calls.items():
+                groups, support = entry["groups"], entry["support"]
+                print(
+                    g,
+                    groups[0][0],
+                    groups[1][0] if len(groups) == 2 else "",
+                    f"EXON_{entry['exon']}",
+                    support[0],
+                    support[1] if len(support) == 2 else 0,
+                    entry["total"] - sum(support),
+                    sep="\t",
+                    file=evidence,
+                )
+
+    def final_alleles(gene):
+        if gene in exon_calls:
+            return [group[0] for group in exon_calls[gene]["groups"]]
+        if exon_calls and gene in ACCESSORY:
+            return []
+        if metrics["assigned." + gene] < 5:
+            return []
+        return refinements[gene][0] if gene in refinements else primary.get(gene, [])
+
+    linkage = linkage_flags(
+        final_alleles("DRB1"), {g: final_alleles(g) for g in ACCESSORY if g in results}
+    )
+    unique = {}
+    if has_signatures:
+        final = {g: final_alleles(g) for g in results}
+        unique = unique_support(index, panel, final, files, out, exon_calls)
+    columns = [
+        "sample",
+        "gene",
+        "allele_1",
+        "allele_2",
+        "score",
+        "assigned_fragments",
+        "covered_blocks",
+        "phase_pairs",
+        "minor_fraction",
+        "status",
+        "alternatives_1",
+        "alternatives_2",
+        "exon_compatible_fragments",
+        "unique_reads_1",
+        "unique_reads_2",
+    ]
+    with (out / "calls.tsv").open("w") as f:
+        writer = csv.DictWriter(f, columns, delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        for g in genes:
+            r = results[g]
+            chosen = (
+                [a for a in extra if a.startswith(g + "*")]
+                if g in ACCESSORY
+                else r["double"]
+            )
+            single = g in ACCESSORY and len(chosen) == 1
+            alternatives = (
+                ([r["single"]] if single else r["alternatives"]) if chosen else []
+            )
+            status = []
+            report_score = r["single_score" if single else "double_score"]
+            minor_fraction = r["minor_fraction"]
+            if g in refinements:
+                chosen, counts_pair, tags = refinements[g]
+                status.extend(tags)
+                if chosen and chosen != primary[g] and "evaluate" in r:
+                    report_score, alternatives = r["evaluate"](chosen)
+                elif not chosen:
+                    alternatives = []
+                if len(chosen) == 2 and counts_pair and sum(counts_pair):
+                    minor_fraction = round(min(counts_pair) / sum(counts_pair), 4)
+            if chosen and metrics["assigned." + g] < 5:
+                chosen, alternatives = [], []
+                status.append("LOW_LOCUS_FRAGMENT_SUPPORT")
+            if g in exon_calls:
+                entry = exon_calls[g]
+                alternatives = entry["groups"]
+                chosen = [group[0] for group in alternatives]
+                report_score = round(100 * entry["explained"] / entry["total"], 3)
+                status = ["EXON_HAPLOTYPE_SUPPORT"]
+                support = entry["support"]
+                if len(support) == 2:
+                    minor_fraction = round(min(support) / sum(support), 4)
+            elif exon_calls and g in ACCESSORY:
+                if chosen:
+                    status = ["LOW_EXON_FRAGMENT_SUPPORT"]
+                chosen, alternatives = [], []
+            if g not in exon_calls and chosen:
+                alternatives = [
+                    list(dict.fromkeys([name, *ambiguities.get((g, name), ()), *group]))
+                    for name, group in zip(chosen, alternatives)
+                ]
+            if not chosen:
+                status.append(
+                    "NO_CALL" if g not in ACCESSORY else "ABSENT_OR_UNRESOLVED"
+                )
+            if any(len(group) > 1 for group in alternatives):
+                status.append("AMBIGUOUS_TYPE")
+            if chosen and not r["informative_windows"] and g not in exon_calls:
+                status.append("REFERENCE_ONLY")
+            if g in ACCESSORY and not exon_calls:
+                status.extend(flags)
+            if g in linkage:
+                status.append(linkage[g])
+            writer.writerow(
+                dict(
+                    exon_compatible_fragments=exon_calls.get(g, {}).get("total", ""),
+                    unique_reads_1=unique[g][0] if g in unique else "",
+                    unique_reads_2=unique[g][1] if g in unique else "",
+                    sample=sample,
+                    gene=g,
+                    allele_1=chosen[0] if chosen else "",
+                    allele_2=chosen[1] if len(chosen) > 1 else "",
+                    score=report_score if chosen else "",
+                    assigned_fragments=metrics["assigned." + g],
+                    covered_blocks=r["blocks"],
+                    phase_pairs=r["phase_pairs"],
+                    minor_fraction=minor_fraction if len(chosen) == 2 else "",
+                    status=";".join(status) or "PASS",
+                    alternatives_1=",".join(alternatives[0]) if alternatives else "",
+                    alternatives_2=",".join(alternatives[1])
+                    if len(alternatives) > 1
+                    else "",
+                )
+            )
+    return metrics
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("index", type=Path)
+    ap.add_argument("out", type=Path)
+    ap.add_argument("sample")
+    ap.add_argument("genes")
+    ap.add_argument("counts", nargs="+")
+    a = ap.parse_args()
+    metrics = run(a.index, a.counts, a.out, a.sample, a.genes.split(","))
+    (a.out / "metrics.json").write_text(json.dumps(metrics) + "\n")

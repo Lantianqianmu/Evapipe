@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Build homologous exon-window profiles from an IPD-IMGT/HLA nucleotide FASTA."""
+
+import argparse
+from collections import Counter, defaultdict
+from difflib import SequenceMatcher
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import shutil
+import tempfile
+import zipfile
+from bisect import bisect_left
+
+from evapipe_output import publish
+from evapipe_reference import (
+    VERSION,
+    checksum,
+    download_reference,
+    download_genomic,
+    local_release,
+    reference_release,
+)
+
+GENES = "A B C DPA1 DPB1 DQA1 DQB1 DRB1 DRB3 DRB4 DRB5".split()
+K = 25
+STEP = 7
+RC = str.maketrans("ACGT", "TGCA")
+
+NAME = re.compile(
+    r"(?:^|[\s|])(?:HLA-)?([A-Z][A-Z0-9-]*\*\d+(?::\d+)*[A-Z]?)(?=[\s|,]|$)"
+)
+
+
+def records(path):
+    with path.open("rb") as f:
+        zipped = f.read(2) == b"\x1f\x8b"
+    with (gzip.open if zipped else open)(path, "rt", encoding="ascii") as stream:
+        name = None
+        parts = []
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if name is not None:
+                    if not parts:
+                        raise ValueError(f"empty FASTA record: {name}")
+                    yield name, "".join(parts)
+                m = NAME.search(line[1:])
+                if not m:
+                    raise ValueError(f"missing IMGT allele designation: {line[:100]}")
+                name, parts = m[1], []
+            else:
+                seq = line.upper().replace("-", "").replace(".", "")
+                if name is None or not re.fullmatch("[ACGTRYMKSWBDHVN]*", seq):
+                    raise ValueError("expected nucleotide FASTA with IMGT allele names")
+                if seq:
+                    parts.append(seq)
+        if not parts:
+            raise ValueError("empty final FASTA record")
+        yield name, "".join(parts)
+
+
+def reference_anchors(ref):
+    seeds = {}
+    for p in range(len(ref) - 12):
+        word = ref[p : p + 13]
+        seeds[word] = -1 if word in seeds else p
+    return seeds
+
+
+def coordinates(ref, seq, lookup):
+    if ref == seq:
+        return range(len(ref))
+    points, back, tails, tips = [], [], [], []
+    for q in range(0, len(seq) - 12, 5):
+        p = lookup.get(seq[q : q + 13], -1)
+        if p < 0:
+            continue
+        k = bisect_left(tails, p)
+        back.append(tips[k - 1] if k else -1)
+        points.append((p, q))
+        if k == len(tails):
+            tails.append(p)
+            tips.append(len(points) - 1)
+        else:
+            tails[k], tips[k] = p, len(points) - 1
+    result = [-1] * len(ref)
+    if not tips:
+        return result
+    j = tips[-1]
+    chain = []
+    while j >= 0:
+        chain.append(points[j])
+        j = back[j]
+    chain.reverse()
+    p, q = chain[0]
+    start = min(p, q, 2 * K)
+    a, b = chain[-1]
+    end = min(len(ref) - a - 13, len(seq) - b - 13, 2 * K)
+    spans = [(p - start, q - start), *chain, (a + 13 + end, b + 13 + end)]
+    for (a, c), (b, d) in zip(spans, spans[1:]):
+        if b - a == d - c:
+            result[a:b] = range(c, d)
+        elif max(b - a, d - c) <= 350:
+            for tag, i, j, u, v in SequenceMatcher(
+                None, ref[a:b], seq[c:d], autojunk=False
+            ).get_opcodes():
+                if tag == "equal" or (tag == "replace" and j - i == v - u):
+                    result[a + i : a + j] = range(c + u, c + v)
+    for p, q in chain:
+        result[p : p + 13] = range(q, q + 13)
+    return result
+
+
+def window_profile(ref, seq, lookup, centers):
+    coord = coordinates(ref, seq, lookup)
+    for p in centers:
+        q = coord[p]
+        word = seq[max(0, q - K // 2) : q + K // 2 + 1] if q >= K // 2 else ""
+        yield (
+            min(word, word.translate(RC)[::-1])
+            if len(word) == K and not (set(word) - set("ACGT"))
+            else ""
+        )
+
+
+def phase_markers(out):
+    # Keep nonoverlapping polymorphic windows for physical phasing. Repeated
+    # sequences with competing coordinates cannot label a phase observation.
+    def emit(rows, dst):
+        if not rows:
+            return
+        seen = {}
+        choices = []
+        for i, col in enumerate(zip(*rows)):
+            cnt = Counter(col)
+            cnt.pop(0, None)
+            total = sum(cnt.values())
+            if not total:
+                continue
+            for marker in cnt:
+                if marker in seen:
+                    seen[marker] = -1
+                else:
+                    seen[marker] = i
+            heterozygosity = 1 - sum((n / total) ** 2 for n in cnt.values())
+            if heterozygosity >= 0.04:
+                choices.append((heterozygosity, i, list(cnt)))
+        selected = []
+        for _, i, markers in sorted(choices, reverse=True):
+            if any(abs(i - j) * STEP < K for j in selected):
+                continue
+            selected.append(i)
+            for marker in markers:
+                if seen[marker] == i:
+                    dst.write(f"{marker}\t{i}\n")
+
+    with (
+        gzip.open(out / "profiles.tsv.gz", "rt") as f,
+        (out / "phase.tsv").open("w") as dst,
+    ):
+        rows = []
+        for line in f:
+            if line.startswith("@"):
+                emit(rows, dst)
+                rows = []
+            else:
+                rows.append(list(map(int, line.split("\t")[1].split())))
+        emit(rows, dst)
+
+
+def build(sources, decoys, out, scanner):
+    alleles = defaultdict(dict)
+    with (out / "background.fa").open("w") as bg:
+        for path, is_decoy in [(p, False) for p in sources] + [
+            (p, True) for p in decoys
+        ]:
+            for name, seq in records(path):
+                gene = name.split("*")[0]
+                bg.write(f">{gene}\n{seq}\n")
+                if gene not in GENES or is_decoy:
+                    continue
+                old = alleles[gene].setdefault(name, seq)
+                if old != seq:
+                    raise ValueError(
+                        f"conflicting sequences for {name}; use --decoy for a second sequence type"
+                    )
+    if not alleles:
+        raise ValueError("no target loci in FASTA")
+    templates = defaultdict(dict)
+    with (Path(__file__).resolve().parents[1] / "data/cds_junctions.tsv").open() as src:
+        next(src)
+        for line in src:
+            name, sha, ends = line.split()
+            templates[name.split("*")[0]][name] = (sha, list(map(int, ends.split(","))))
+    next_id = 1
+    layout = {}
+    with (
+        (out / "catalog.tsv").open("w") as catalog,
+        (out / "windows.tsv").open("w") as markers,
+        gzip.open(out / "profiles.tsv.gz", "wt") as profiles,
+    ):
+        for gene in GENES:
+            if gene not in alleles:
+                continue
+            table = alleles[gene]
+            for name, n in Counter(":".join(a.split(":")[:3]) for a in table).items():
+                catalog.write(f"{name}\t{n}\n")
+            counts = Counter(table.values())
+            lengths = sorted(len(s) for s in table.values())
+            typical = lengths[(len(lengths) - 1) * 9 // 10]
+            ref = max(
+                (s for s in counts if len(s) >= typical),
+                key=lambda s: (counts[s], -abs(len(s) - typical), s),
+            )
+            ends = []
+            verified = []
+            for name, (sha, junctions) in templates[gene].items():
+                seq = table.get(name, "")
+                if (
+                    hashlib.sha256(seq.encode()).hexdigest() == sha
+                    and len(seq) >= typical * 0.9
+                ):
+                    verified.append((counts[seq], seq, junctions))
+            if verified:
+                _, ref, ends = max(verified)
+            lookup = reference_anchors(ref)
+            centers = []
+            labels = []
+            for exon, (start, end) in enumerate(zip([0, *ends], [*ends, len(ref)]), 1):
+                for q in range(start + K // 2, end - K // 2, STEP):
+                    centers.append(q)
+                    labels.append(f"{exon}.{q - start}")
+            if not centers:
+                raise ValueError(f"{gene} has no usable windows")
+            layout[gene] = dict(reference_length=len(ref), masked_junctions=ends)
+            profiles.write("@" + gene + "\t" + " ".join(labels) + "\n")
+            cache, ids, seen = {}, {}, set()
+            for name, seq in table.items():
+                if seq not in cache:
+                    row = []
+                    for word in window_profile(ref, seq, lookup, centers):
+                        if word and word not in ids:
+                            ids[word] = next_id
+                            next_id += 1
+                            markers.write(f"{word}\t{gene}\t{ids[word]}\n")
+                        row.append(ids.get(word, 0))
+                    cache[seq] = " ".join(map(str, row))
+                key = (":".join(name.split(":")[:3]), cache[seq])
+                if key not in seen:
+                    profiles.write(key[0] + "\t" + key[1] + "\n")
+                    seen.add(key)
+    phase_markers(out)
+    subprocess.run(
+        [
+            scanner,
+            "screen",
+            out / "windows.tsv",
+            out / "background.fa",
+            out / "markers.tsv",
+        ],
+        check=True,
+    )
+    (out / "windows.tsv").unlink()
+    (out / "background.fa").unlink()
+    return layout
+
+
+def build_genomic(path, out, scanner):
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        source = path
+        if zipfile.is_zipfile(path):
+            source = Path(tmp) / "hla_gen.fasta"
+            with zipfile.ZipFile(path) as archive:
+                if source.name not in archive.namelist():
+                    raise ValueError("expected hla_gen.fasta in genomic archive")
+                with archive.open(source.name) as src, source.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        sequences = Path(tmp) / "sequences.tsv"
+        with sequences.open("w") as dst:
+            for name, seq in records(source):
+                if name.startswith("DRB"):
+                    print(":".join(name.split(":")[:3]), seq, sep="\t", file=dst)
+        with (out / "genomic.tsv").open("w") as profiles:
+            subprocess.run(
+                [scanner, "flanks", out / "markers.tsv", sequences, out / "flanks.tsv"],
+                stdout=profiles, check=True,
+            )
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("fasta", type=Path, nargs="*")
+    ap.add_argument("--imgt-version", help="IPD-IMGT/HLA version for supplied FASTA")
+    ap.add_argument("-o", "--output-dir", required=True, type=Path)
+    ap.add_argument("--decoy", type=Path, action="append", default=[])
+    ap.add_argument("--genomic", type=Path)
+    args = ap.parse_args()
+    dest = args.output_dir.resolve()
+    if dest.exists() and not dest.is_dir():
+        ap.error(f"output is not a directory: {dest}")
+    if args.imgt_version is not None and (
+        not args.fasta or not re.fullmatch(VERSION, args.imgt_version)
+    ):
+        ap.error("--imgt-version requires a local FASTA and a release such as 3.66.0")
+    protected = [p.resolve(strict=True) for p in args.fasta + args.decoy]
+    if args.genomic:
+        protected.append(args.genomic.resolve(strict=True))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    scanner = Path(__file__).resolve().with_name("evapipe-kmers")
+    staging_parent = dest if dest.is_dir() else dest.parent
+    with tempfile.TemporaryDirectory(dir=staging_parent) as tmp:
+        out = Path(tmp) / "index"
+        out.mkdir()
+        primary, downloaded = args.fasta, None
+        if not primary:
+            fasta, downloaded = download_reference(out)
+            primary = [fasta]
+
+        sources = []
+        for path, decoy in [(p, False) for p in primary] + [(p, True) for p in args.decoy]:
+            sha256 = checksum(path)
+            if downloaded and not decoy:
+                provenance = {
+                    key: downloaded[key] for key in ("imgt_version", "imgt_commit")
+                }
+            else:
+                provenance = local_release(path, sha256)
+                if (
+                    not decoy
+                    and args.imgt_version
+                    and provenance.get("imgt_version") != args.imgt_version
+                ):
+                    if provenance.get("imgt_version"):
+                        ap.error("--imgt-version conflicts with the verified source release")
+                    provenance = {"imgt_version": args.imgt_version}
+            sources.append(dict(name=path.name, sha256=sha256, decoy=decoy, **provenance))
+        layout = build(primary, args.decoy, out, scanner)
+        provenance = reference_release(sources)
+        if downloaded:
+            provenance["download"] = {
+                "fasta": primary[0].name,
+                "url": downloaded["url"],
+                "sha256": sources[0]["sha256"],
+            }
+        genomic = args.genomic
+        genomic_url = None
+        if not genomic and downloaded and any(g.startswith("DRB") for g in layout):
+            genomic, genomic_url = download_genomic(out, downloaded["imgt_commit"])
+        if genomic:
+            digest = checksum(genomic)
+            known = local_release(genomic, digest).get("imgt_version")
+            if known and provenance["imgt_version"] not in (known, "unknown"):
+                ap.error("coding and genomic FASTAs are from different releases")
+            build_genomic(genomic, out, scanner)
+            provenance["genomic"] = dict(name=genomic.name, sha256=digest)
+            if genomic_url:
+                provenance["genomic"]["url"] = genomic_url
+        (out / "manifest.json").write_text(
+            json.dumps(
+                dict(
+                    format=4,
+                    k=K,
+                    step=STEP,
+                    genes=list(layout),
+                    layout=layout,
+                    inputs=sources,
+                    **provenance,
+                ),
+                indent=2,
+            )
+            + "\n"
+        )
+        stale = ()
+        old_manifest = dest / "manifest.json"
+        if not genomic and old_manifest.is_file():
+            try:
+                previous = json.loads(old_manifest.read_text())
+            except (UnicodeError, ValueError):
+                previous = {}
+            if isinstance(previous, dict) and previous.get("format") == 4 and previous.get("genomic"):
+                stale = ("flanks.tsv", "genomic.tsv")
+        publish(out, dest, protected, stale)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"index build failed: {exc}") from exc

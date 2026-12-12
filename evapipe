@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Competitive fragment mapping and HLA genotyping."""
+
+import argparse
+import concurrent.futures
+import gzip
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "0.6.0"
+BASE = Path(__file__).resolve().parent
+TOOLS = (
+    BASE / "bin"
+    if (BASE / "bin/evapipe-index").is_file()
+    else BASE.parent / "share/evapipe/bin"
+)
+sys.path.insert(0, str(TOOLS))
+from evapipe_output import directory_lock, publish
+from evapipe_reference import reference_release
+
+PANEL = "A B C DPA1 DPB1 DQA1 DQB1 DRB1 DRB3 DRB4 DRB5".split()
+
+
+def genotype(args, parser):
+    start = time.monotonic()
+    if args.fq:
+        if args.fq2 or len(args.fq) > 2:
+            parser.error(
+                "--fq accepts one R1 or one R1/R2 pair; use -1/-2 for multiple lanes"
+            )
+        args.fq1, args.fq2 = args.fq[:1], args.fq[1:]
+    if args.threads < 1:
+        parser.error("threads must be positive")
+    if args.fq2 and len(args.fq1) != len(args.fq2):
+        parser.error("one R2 is required for every R1 lane")
+    fastqs = [p.resolve(strict=True) for p in [*args.fq1, *args.fq2]]
+    if len(set(fastqs)) != len(fastqs):
+        parser.error("each input FASTQ must be distinct")
+    args.output_dir = args.output_dir.resolve()
+    if args.output_dir.exists() and not args.output_dir.is_dir():
+        parser.error("output path is not a directory")
+    sample = args.sample if args.sample is not None else args.fq1[0].name.split(".")[0]
+    if any(c in sample for c in "\t\r\n") or (
+        args.sample is not None
+        and (not sample or sample in {".", ".."} or any(c in sample for c in "/\\"))
+    ):
+        parser.error("invalid sample name")
+    args.output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_parent = (
+        args.output_dir if args.output_dir.is_dir() else args.output_dir.parent
+    )
+    with tempfile.TemporaryDirectory(dir=staging_parent) as directory:
+        tmp = Path(directory)
+        stage = tmp / "sample"
+        stage.mkdir()
+
+        with directory_lock(args.index, shared=True):
+            genotype_stage(args, parser, tmp, stage, sample, start)
+
+        (stage / "calls.tsv").rename(stage / "evapipe_calls.tsv")
+        prefix = f"{sample}_" if args.sample is not None else ""
+        if prefix:
+            for path in list(stage.iterdir()):
+                path.rename(path.with_name(prefix + path.name))
+        stale = (prefix + "alignments.tsv.gz",) if args.calls_only else ()
+        publish(stage, args.output_dir, fastqs, stale)
+
+
+def genotype_stage(args, parser, tmp, stage, sample, start):
+    manifest = json.loads((args.index / "manifest.json").read_text())
+    if manifest.get("format") != 4:
+        parser.error("incompatible reference format")
+    genes = [g.strip().upper().removeprefix("HLA-") for g in args.genes.split(",")]
+    if (
+        not genes
+        or set(genes) - set(manifest["genes"])
+        or len(set(genes)) != len(genes)
+    ):
+        parser.error(
+            "genes must be distinct loci present in the index: "
+            + ",".join(manifest["genes"])
+        )
+    mask = sum(1 << PANEL.index(g) for g in genes)
+
+    def scan(i):
+        cnt = tmp / f"{i}.counts"
+        aln = tmp / f"{i}.tsv.gz"
+        subprocess.run(
+            [
+                TOOLS / "evapipe-kmers",
+                "count",
+                args.index / "markers.tsv",
+                args.fq1[i],
+                args.fq2[i] if args.fq2 else "-",
+                cnt,
+                aln if not args.calls_only else "-",
+                str(mask),
+                args.index / "phase.tsv",
+                *([args.index / "flanks.tsv"] if manifest.get("genomic") else []),
+            ],
+            check=True,
+        )
+        return cnt, aln
+
+    with concurrent.futures.ThreadPoolExecutor(
+        min(args.threads, len(args.fq1))
+    ) as pool:
+        lanes = list(pool.map(scan, range(len(args.fq1))))
+    scanned = time.monotonic()
+    subprocess.run(
+        [
+            sys.executable,
+            TOOLS / "evapipe-fit",
+            args.index,
+            stage,
+            sample,
+            ",".join(genes),
+            *[p for p, _ in lanes],
+        ],
+        check=True,
+    )
+    if not args.calls_only:
+        target = stage / "alignments.tsv.gz"
+        if len(lanes) == 1:
+            os.replace(lanes[0][1], target)
+        else:
+            with gzip.open(target, "wb", compresslevel=1) as dest:
+                for i, (_, f) in enumerate(lanes):
+                    with gzip.open(f, "rb") as src:
+                        if i:
+                            next(src)
+                        shutil.copyfileobj(src, dest)
+    metrics = stage / "metrics.json"
+    data = json.loads(metrics.read_text())
+    data.update(
+        sample=sample,
+        version=VERSION,
+        reference=manifest["inputs"],
+        genes=genes,
+        scan_seconds=round(scanned - start, 3),
+        total_seconds=round(time.monotonic() - start, 3),
+    )
+    provenance = reference_release(manifest["inputs"])
+    data.update(provenance)
+    if manifest.get("genomic"):
+        data["genomic"] = manifest["genomic"]
+    metrics.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    class ShowVersion(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            print(VERSION if option_string == "-v" else "evapipe " + VERSION)
+            parser.exit()
+
+    ap.add_argument("-v", "--version", action=ShowVersion, nargs=0,
+                    help="show version and exit")
+    subs = ap.add_subparsers(required=True, dest="command")
+    idx = subs.add_parser("index", help="build a reusable IMGT nucleotide FASTA index")
+    idx.add_argument(
+        "fasta",
+        type=Path,
+        nargs="*",
+        help="allele FASTAs (.gz supported), or omit to download the latest release",
+    )
+    idx.add_argument("-o", "--output-dir", type=Path, required=True)
+    idx.add_argument(
+        "--decoy",
+        type=Path,
+        action="append",
+        default=[],
+        help="additional IMGT FASTA screened for shared markers",
+    )
+    idx.add_argument("--imgt-version", help="IPD-IMGT/HLA version for supplied FASTA")
+    idx.add_argument("--genomic", type=Path, help="matching IMGT genomic FASTA or hla_gen.fasta.zip for DRB phasing")
+    gt = subs.add_parser(
+        "genotype", help="map fragments, score genotypes and write TSV output"
+    )
+    inputs = gt.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
+        "-1", "--fq1", nargs="+", type=Path, help="R1 FASTQ(s), one per lane"
+    )
+    inputs.add_argument(
+        "--fq", nargs="+", type=Path, help="one single-end file or a pair of mate files"
+    )
+    gt.add_argument(
+        "-2",
+        "--fq2",
+        nargs="+",
+        type=Path,
+        default=[],
+        help="matching R2 FASTQ(s); omit for single-end reads",
+    )
+    gt.add_argument("-i", "--index", type=Path, required=True)
+    gt.add_argument(
+        "-g",
+        "--genes",
+        default=",".join(PANEL),
+        help="comma-separated target loci (default: all eleven)",
+    )
+    gt.add_argument("-o", "--output-dir", type=Path, required=True)
+    gt.add_argument("-s", "--sample", help="sample name and output filename prefix")
+    gt.add_argument(
+        "-t", "--threads", type=int, default=4, help="maximum concurrent lanes"
+    )
+    gt.add_argument(
+        "--calls-only", action="store_true", help="omit the per-fragment alignment TSV"
+    )
+    args = ap.parse_args()
+    if args.command == "index":
+        cmd = [
+            sys.executable,
+            TOOLS / "evapipe-index",
+            *args.fasta,
+            "-o",
+            args.output_dir,
+        ]
+        if args.genomic:
+            cmd.extend(["--genomic", args.genomic])
+        if args.imgt_version is not None:
+            cmd.extend(["--imgt-version", args.imgt_version])
+        for decoy in args.decoy:
+            cmd.extend(["--decoy", decoy])
+        subprocess.run(cmd, check=True)
+    else:
+        genotype(args, gt)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
