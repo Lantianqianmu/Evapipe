@@ -51,7 +51,7 @@ class CommandLineTest(unittest.TestCase):
     def test_version_flags(self):
         help_text = subprocess.check_output([ROOT / "evapipe", "-h"], text=True)
         self.assertIn("-v, --version", help_text)
-        for flag, output in [("-v", "0.6.0"), ("--version", "evapipe 0.6.0")]:
+        for flag, output in [("-v", "0.8.0"), ("--version", "evapipe 0.8.0")]:
             self.assertEqual(
                 subprocess.check_output([ROOT / "evapipe", flag], text=True).strip(),
                 output,
@@ -167,13 +167,13 @@ class CommandLineTest(unittest.TestCase):
                     ),
                     80,
                 )
-            self.assertEqual(json.loads((dest / "metrics.json").read_text())["version"], "0.6.0")
+            self.assertEqual(json.loads((dest / "metrics.json").read_text())["version"], "0.8.0")
             self.assertEqual(json.loads((dest / "metrics.json").read_text())["imgt_version"], "3.70.0")
             (dest / "unrelated.txt").write_text("keep")
             cmd("genotype", "--fq", r1, r2, "-g", "A", "-i", idx, "-o", dest, "-s", "S")
             self.assertEqual(
                 {p.name for p in dest.glob("S_*")},
-                {"S_evapipe_calls.tsv", "S_alignments.tsv.gz", "S_fragment_evidence.tsv", "S_metrics.json"},
+                {"S_evapipe_calls.tsv", "S_alignments.tsv.gz", "S_fragment_evidence.tsv", "S_marker_evidence.tsv", "S_metrics.json"},
             )
             cmd("genotype", "--fq", r1, r2, "-g", "A", "-i", idx, "-o", dest, "--sample", "T")
             previous = {path.name: path.read_bytes() for path in dest.iterdir()}

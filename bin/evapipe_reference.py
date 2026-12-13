@@ -1,5 +1,6 @@
 """IPD-IMGT/HLA download and reference provenance."""
 
+import gzip
 import hashlib
 import json
 import re
@@ -129,3 +130,38 @@ def download_genomic(out, commit):
     with urlopen(url, timeout=90) as response, (out / name).open("wb") as stream:
         shutil.copyfileobj(response, stream)
     return out / name, url
+
+
+NAME = re.compile(
+    r"(?:^|[\s|])(?:HLA-)?([A-Z][A-Z0-9-]*\*\d+(?::\d+)*[A-Z]?)(?=[\s|,]|$)"
+)
+
+
+def records(path):
+    with path.open("rb") as f:
+        zipped = f.read(2) == b"\x1f\x8b"
+    with (gzip.open if zipped else open)(path, "rt", encoding="ascii") as stream:
+        name = None
+        parts = []
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if name is not None:
+                    if not parts:
+                        raise ValueError(f"empty FASTA record: {name}")
+                    yield name, "".join(parts)
+                m = NAME.search(line[1:])
+                if not m:
+                    raise ValueError(f"missing IMGT allele designation: {line[:100]}")
+                name, parts = m[1], []
+            else:
+                seq = line.upper().replace("-", "").replace(".", "")
+                if name is None or not re.fullmatch("[ACGTRYMKSWBDHVN]*", seq):
+                    raise ValueError("expected nucleotide FASTA with IMGT allele names")
+                if seq:
+                    parts.append(seq)
+        if not parts:
+            raise ValueError("empty final FASTA record")
+        yield name, "".join(parts)

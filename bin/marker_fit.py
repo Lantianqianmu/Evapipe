@@ -1,4 +1,4 @@
-"""Fit locus-unique fragment haplotypes when DRB coverage spans just one exon."""
+"""Fit marker combinations when assigned DRB signals span a single exon."""
 
 import json
 from collections import Counter, defaultdict
@@ -9,7 +9,7 @@ from fragment_fit import FragmentComparisons, vocabulary
 DRB = ("DRB1", "DRB3", "DRB4", "DRB5")
 
 
-def covered_exon(panel, counts):
+def single_signal_exon(panel, counts):
     exons = set()
     for g in DRB:
         if g not in panel:
@@ -82,8 +82,8 @@ def genotype(classes, labels, catalog):
     )
 
 
-def recover(index, panel, counts, files, catalog):
-    exon = covered_exon(panel, counts)
+def single_exon_candidates(index, panel, counts, files, catalog):
+    exon = single_signal_exon(panel, counts)
     if exon is None or len(set(panel).intersection(DRB)) < 2:
         return {}
     layouts = json.loads((index / "manifest.json").read_text())["layout"]
@@ -170,4 +170,6 @@ def recover(index, panel, counts, files, catalog):
                 support=[r["single_count"]],
                 explained=r["single_count"],
             )
-    return results
+    # Recheck explanation after collapsing a two-copy candidate to one.
+    return {g: r for g, r in results.items()
+            if r["explained"] >= max(5, 0.8 * r["total"])}

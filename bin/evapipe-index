@@ -12,12 +12,13 @@ import re
 import subprocess
 import shutil
 import tempfile
-import zipfile
+from genomic_index import build_genomic, INTRONS
 from bisect import bisect_left
 
 from evapipe_output import publish
 from evapipe_reference import (
     VERSION,
+    records,
     checksum,
     download_reference,
     download_genomic,
@@ -29,41 +30,6 @@ GENES = "A B C DPA1 DPB1 DQA1 DQB1 DRB1 DRB3 DRB4 DRB5".split()
 K = 25
 STEP = 7
 RC = str.maketrans("ACGT", "TGCA")
-
-NAME = re.compile(
-    r"(?:^|[\s|])(?:HLA-)?([A-Z][A-Z0-9-]*\*\d+(?::\d+)*[A-Z]?)(?=[\s|,]|$)"
-)
-
-
-def records(path):
-    with path.open("rb") as f:
-        zipped = f.read(2) == b"\x1f\x8b"
-    with (gzip.open if zipped else open)(path, "rt", encoding="ascii") as stream:
-        name = None
-        parts = []
-        for line in stream:
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith(">"):
-                if name is not None:
-                    if not parts:
-                        raise ValueError(f"empty FASTA record: {name}")
-                    yield name, "".join(parts)
-                m = NAME.search(line[1:])
-                if not m:
-                    raise ValueError(f"missing IMGT allele designation: {line[:100]}")
-                name, parts = m[1], []
-            else:
-                seq = line.upper().replace("-", "").replace(".", "")
-                if name is None or not re.fullmatch("[ACGTRYMKSWBDHVN]*", seq):
-                    raise ValueError("expected nucleotide FASTA with IMGT allele names")
-                if seq:
-                    parts.append(seq)
-        if not parts:
-            raise ValueError("empty final FASTA record")
-        yield name, "".join(parts)
-
 
 def reference_anchors(ref):
     seeds = {}
@@ -271,28 +237,6 @@ def build(sources, decoys, out, scanner):
     return layout
 
 
-def build_genomic(path, out, scanner):
-    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
-        source = path
-        if zipfile.is_zipfile(path):
-            source = Path(tmp) / "hla_gen.fasta"
-            with zipfile.ZipFile(path) as archive:
-                if source.name not in archive.namelist():
-                    raise ValueError("expected hla_gen.fasta in genomic archive")
-                with archive.open(source.name) as src, source.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-        sequences = Path(tmp) / "sequences.tsv"
-        with sequences.open("w") as dst:
-            for name, seq in records(source):
-                if name.startswith("DRB"):
-                    print(":".join(name.split(":")[:3]), seq, sep="\t", file=dst)
-        with (out / "genomic.tsv").open("w") as profiles:
-            subprocess.run(
-                [scanner, "flanks", out / "markers.tsv", sequences, out / "flanks.tsv"],
-                stdout=profiles, check=True,
-            )
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("fasta", type=Path, nargs="*")
@@ -300,6 +244,7 @@ def main():
     ap.add_argument("-o", "--output-dir", required=True, type=Path)
     ap.add_argument("--decoy", type=Path, action="append", default=[])
     ap.add_argument("--genomic", type=Path)
+    ap.add_argument("--introns", type=Path)
     args = ap.parse_args()
     dest = args.output_dir.resolve()
     if dest.exists() and not dest.is_dir():
@@ -309,6 +254,8 @@ def main():
     ):
         ap.error("--imgt-version requires a local FASTA and a release such as 3.66.0")
     protected = [p.resolve(strict=True) for p in args.fasta + args.decoy]
+    if args.introns:
+        protected.append(args.introns.resolve(strict=True))
     if args.genomic:
         protected.append(args.genomic.resolve(strict=True))
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -357,8 +304,13 @@ def main():
             known = local_release(genomic, digest).get("imgt_version")
             if known and provenance["imgt_version"] not in (known, "unknown"):
                 ap.error("coding and genomic FASTAs are from different releases")
-            build_genomic(genomic, out, scanner)
-            provenance["genomic"] = dict(name=genomic.name, sha256=digest)
+            build_genomic(genomic, out, scanner, args.introns or INTRONS)
+            stored = genomic.name if genomic_url else "four-field.reference"
+            if not genomic_url:
+                shutil.copyfile(genomic, out / stored)
+            provenance["genomic"] = dict(name=genomic.name, sha256=digest,
+                                         stored=stored, panel_flanks=True,
+                                         intron_annotations=checksum(args.introns or INTRONS))
             if genomic_url:
                 provenance["genomic"]["url"] = genomic_url
         (out / "manifest.json").write_text(
@@ -376,15 +328,22 @@ def main():
             )
             + "\n"
         )
-        stale = ()
+        stale = []
         old_manifest = dest / "manifest.json"
-        if not genomic and old_manifest.is_file():
+        if old_manifest.is_file():
             try:
                 previous = json.loads(old_manifest.read_text())
             except (UnicodeError, ValueError):
                 previous = {}
-            if isinstance(previous, dict) and previous.get("format") == 4 and previous.get("genomic"):
-                stale = ("flanks.tsv", "genomic.tsv")
+            if isinstance(previous, dict) and previous.get("format") == 4:
+                old = previous.get("genomic")
+                if isinstance(old, dict):
+                    if old.get("panel_flanks") and not genomic:
+                        stale.append("introns.tsv")
+                    if old.get("drb_flanks", True) and not (out / "flanks.tsv").exists():
+                        stale.extend(("flanks.tsv", "genomic.tsv"))
+                    if old.get("stored") == "four-field.reference" and not (out / "four-field.reference").exists():
+                        stale.append("four-field.reference")
         publish(out, dest, protected, stale)
 
 

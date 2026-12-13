@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.6.0"
+VERSION = "0.8.0"
 BASE = Path(__file__).resolve().parent
 TOOLS = (
     BASE / "bin"
@@ -22,6 +22,7 @@ TOOLS = (
 )
 sys.path.insert(0, str(TOOLS))
 from evapipe_output import directory_lock, publish
+from genomic_index import prepare
 from evapipe_reference import reference_release
 
 PANEL = "A B C DPA1 DPB1 DQA1 DQB1 DRB1 DRB3 DRB4 DRB5".split()
@@ -68,7 +69,11 @@ def genotype(args, parser):
         if prefix:
             for path in list(stage.iterdir()):
                 path.rename(path.with_name(prefix + path.name))
-        stale = (prefix + "alignments.tsv.gz",) if args.calls_only else ()
+        stale = []
+        if args.calls_only:
+            stale.append(prefix + "alignments.tsv.gz")
+        if args.fields == 3:
+            stale.append(prefix + "four_field.tsv")
         publish(stage, args.output_dir, fastqs, stale)
 
 
@@ -86,6 +91,8 @@ def genotype_stage(args, parser, tmp, stage, sample, start):
             "genes must be distinct loci present in the index: "
             + ",".join(manifest["genes"])
         )
+    genomic = manifest.get("genomic") or {}
+    index, source, supplemental = prepare(args.index, genomic, tmp, TOOLS / "evapipe-kmers")
     mask = sum(1 << PANEL.index(g) for g in genes)
 
     def scan(i):
@@ -95,14 +102,14 @@ def genotype_stage(args, parser, tmp, stage, sample, start):
             [
                 TOOLS / "evapipe-kmers",
                 "count",
-                args.index / "markers.tsv",
+                index / "markers.tsv",
                 args.fq1[i],
                 args.fq2[i] if args.fq2 else "-",
                 cnt,
                 aln if not args.calls_only else "-",
                 str(mask),
-                args.index / "phase.tsv",
-                *([args.index / "flanks.tsv"] if manifest.get("genomic") else []),
+                index / "phase.tsv",
+                *([index / "flanks.tsv", index / "introns.tsv"] if supplemental else []),
             ],
             check=True,
         )
@@ -117,7 +124,7 @@ def genotype_stage(args, parser, tmp, stage, sample, start):
         [
             sys.executable,
             TOOLS / "evapipe-fit",
-            args.index,
+            index,
             stage,
             sample,
             ",".join(genes),
@@ -138,9 +145,13 @@ def genotype_stage(args, parser, tmp, stage, sample, start):
                         shutil.copyfileobj(src, dest)
     metrics = stage / "metrics.json"
     data = json.loads(metrics.read_text())
+    if args.fields == 4:
+        from four_field import refine_four
+        data["four_field"] = refine_four(source, stage, tmp, args, TOOLS / "evapipe-kmers", data)
     data.update(
         sample=sample,
         version=VERSION,
+        fields=args.fields,
         reference=manifest["inputs"],
         genes=genes,
         scan_seconds=round(scanned - start, 3),
@@ -179,7 +190,8 @@ def main():
         help="additional IMGT FASTA screened for shared markers",
     )
     idx.add_argument("--imgt-version", help="IPD-IMGT/HLA version for supplied FASTA")
-    idx.add_argument("--genomic", type=Path, help="matching IMGT genomic FASTA or hla_gen.fasta.zip for DRB phasing")
+    idx.add_argument("--introns", type=Path, help="verified genomic intron intervals TSV")
+    idx.add_argument("--genomic", type=Path, help="matching genomic FASTA or hla_gen.fasta.zip for all-locus phasing")
     gt = subs.add_parser(
         "genotype", help="map fragments, score genotypes and write TSV output"
     )
@@ -198,6 +210,8 @@ def main():
         default=[],
         help="matching R2 FASTQ(s); omit for single-end reads",
     )
+    gt.add_argument("--fields", type=int, choices=(3, 4), default=3,
+                    help="maximum allele fields (default 3, 4 falls back without intron support)")
     gt.add_argument("-i", "--index", type=Path, required=True)
     gt.add_argument(
         "-g",
@@ -222,6 +236,8 @@ def main():
             "-o",
             args.output_dir,
         ]
+        if args.introns:
+            cmd.extend(["--introns", args.introns])
         if args.genomic:
             cmd.extend(["--genomic", args.genomic])
         if args.imgt_version is not None:

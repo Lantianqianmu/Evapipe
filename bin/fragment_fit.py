@@ -92,7 +92,7 @@ class FragmentComparisons:
             (va & vb if partner else (va | vb) - left - right, left, right)
         )
 
-    def count(self, files, dest, *, genomic=False, exclusive=False):
+    def count(self, files, dest, *, genomic=False, exclusive=False, whole=False):
         tool = Path(__file__).resolve().with_name("evapipe-confirm")
         options = list(self.tests)
         backgrounds = {}
@@ -118,11 +118,11 @@ class FragmentComparisons:
             competitors.append(ids)
         spec = dest / "fragment-model.tmp"
         with spec.open("w") as out:
-            print(len(backgrounds), len(options), file=out)
+            print(len(backgrounds), len(options), max(self.words) if whole else 0, file=out)
             for words in backgrounds:
                 print(len(words), *sorted(words), file=out)
             for (_, _, partner), bins, ids in zip(options, self.features, competitors):
-                print(2 if exclusive else int(bool(partner)), len(ids), *ids, file=out)
+                print(3 if whole else 2 if exclusive else int(bool(partner)), len(ids), *ids, file=out)
                 for words in bins:
                     print(len(words), *sorted(words), file=out)
         try:
@@ -161,10 +161,10 @@ def unique_support(index, panel, final, files, out, exon_calls):
 
 
 def genomic_votes(model, evidence, files, out):
-    """Phase tied DRB substitutions using independent genomic sequence."""
+    """Phase tied coding substitutions using independent genomic sequence."""
     tied = [
         key for key, (x, y, unassigned) in evidence.items()
-        if key[0].startswith("DRB") and key[2] and not x and not y and unassigned >= 5
+        if key[2] and not x and not y and unassigned >= 5
     ]
     if not tied or not (model.index / "genomic.tsv").is_file():
         return {}
@@ -394,34 +394,6 @@ def refine_calls(
         result[g] = chosen, None, tags
     result, ambiguities = challenge_nearby(model, result, counts, catalog, files, out)
     reconcile_pairs(model, primary, result, files, out)
-    # Verify the final two copies against each other, using the updated sample
-    # background in case another locus changed during proposal selection.
-    model.bg = list(
-        dict.fromkeys(n for chosen, _, _ in result.values() for n in chosen)
-    )
-    model.tests.clear()
-    model.features.clear()
-    for chosen, _, _ in result.values():
-        if len(chosen) == 2:
-            model.add(*chosen)
-    support = model.count(files, out)
-    with (out / "fragment_evidence.tsv").open("a") as f:
-        for (a, b, _), values in support.items():
-            print(a.split("*")[0], a, b, "FINAL", *values, sep="\t", file=f)
-    for g, (chosen, _, tags) in list(result.items()):
-        pair = None
-        if len(chosen) == 2 and (*chosen, None) in support:
-            a, b, _ = support[tuple(chosen) + (None,)]
-            pair = (a, b)
-            if min(pair) < 5 or min(pair) < 0.03 * sum(pair):
-                chosen = [chosen[int(b > a)]]
-                tags.append("LOW_SECOND_FRAGMENT_SUPPORT")
-        if metrics["assigned." + g] < 5:
-            chosen = []
-            tags.append("LOW_LOCUS_FRAGMENT_SUPPORT")
-        if set(chosen) != set(primary[g]):
-            tags.append("FRAGMENT_REFINED")
-        result[g] = chosen, pair, tags
     return result, ambiguities
 
 

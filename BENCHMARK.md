@@ -1,6 +1,6 @@
-# Evapipe 0.5.1 validation
+# Evapipe validation
 
-## Full libraries
+## 0.5.1 full libraries
 
 We scanned 96,621,936 paired fragments from 12 local fragmented-amplicon libraries with IPD-IMGT/HLA 3.66.0 coding and genomic references. Each library contributes eight individual loci and one combined DRB3/4/5 group. For each group, we compare the unordered set of reported representative alleles at the resolution supplied for each reference allele. Extra or missing calls fail the comparison. An alternative alone earns no credit. This comparison does not test copy number.
 
@@ -34,3 +34,24 @@ Two global fits could agree on a wrong allele when the diagnostic bases occupy o
 ## 0.6.0 joint search regression
 
 All 12 full libraries were rescanned with the same reference. No unordered genotype changed from 0.5.1. Agreement remained 104/108 at the supplied resolution and 105/108 at two fields. Per-library runtime was 19.9 to 94.4 seconds. All 83 two-allele rows matched the ordered exclusive fragment counts in their evidence files. The installed build reproduced the replicate, downsampled, weak-support and exon control genotypes, with one change in ordering only. Both reference modes passed all 12 reciprocal simulations. Randomized tests compared the native search with exhaustive scoring in both input orders across 80 synthetic matrices with missing windows.
+
+## 0.7.0 four-field development controls
+
+Five pairs of IPD-IMGT/HLA 3.66.0 genomic records (A, B, C, DQB1 and DRB1) were selected for an isolated substitution between two fourth-field subtypes of one coding allele. Each pair was simulated in three configurations, first subtype only, second subtype only and both together. Each input allele contributed 3,000 paired 125-base reads drawn from 170–300 bp fragments with 0.1% random substitution errors. The initial requirement for a locus-unique diagnostic word left the B and DRB1 cases unresolved. A separate shared locus anchor on the same fragment recovered these cases. The full reference run matched 15/15 expected unordered calls. These are development controls selected for a resolvable difference. They do not estimate performance on a population sample, compound variants or alleles missing from the reference.
+
+The tests also cover allele mixtures below the second-copy threshold, incomplete references, missing or low-quality coverage, phase ties, a partially resolvable pair, and an off-locus shared variant without an anchor. Reported fourth fields depend on the initial coding calls. Independent genomic truth is needed to validate four-field accuracy on real libraries.
+
+## 0.8.0 regression and four-field evidence
+
+Both modes processed all 96,621,936 read pairs across the 12 full libraries using the same 3.66.0 reference. We compared the unordered set of reported coding representatives for each of the 11 loci separately, including each accessory DRB locus. For the genomic calls we independently removed the fourth field and collapsed duplicate coding names. We also checked the original coding columns. The 0.6.0 results are a regression baseline. They cannot establish the accuracy of the fourth field.
+
+| Check | Agreement with 0.6.0 |
+|---|---:|
+| Default three-field output | 132/132 |
+| Four-field output projected to coding names | 132/132 |
+| Coding columns preserved by the genomic model | 132/132 |
+| Additional regression cases per mode, covering six full replicates, six subsets, three DRB controls and 16 exon-only simulations | 229/229 |
+
+The 132 rows include 116 reports and 16 matching no-calls. None of the 12 full libraries triggered the single-exon DRB branch. All 116 reported loci passed the intron check. Of these, 4 had fully extended representatives, 12 had a partial extension, 96 had competing genomic genotypes and 4 lacked a testable genomic contrast. All 16 extensions were conditional on ambiguous coding calls. Two genomic splits led to more than two accessory DRB representatives. The software flags these cases for review and retains the evidence.
+
+For independent checks of expected sequence states, all 15 simulated genomic genotypes described above matched at four fields. In both modes all 16 exon-only DRB3 controls matched the expected pair at two fields. Every exon-only simulation requested at four fields produced an intron warning and retained the shorter calls. The 12 reciprocal allele challenges also matched the expected coding names. These controls test specific contrasts rather than population accuracy.

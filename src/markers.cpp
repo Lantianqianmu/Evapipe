@@ -27,7 +27,7 @@ struct Marker {
 using Index = unordered_map<uint64_t, Marker>;
 
 template <class Consumer>
-void words(const string &s, const string *quality, Consumer consume) {
+void words(const string &s, const string *quality, Consumer consume, int min_quality = 15) {
   uint64_t f = 0, r = 0;
   int valid = 0;
   for (size_t i = 0; i < s.size(); ++i) {
@@ -54,7 +54,7 @@ void words(const string &s, const string *quality, Consumer consume) {
       f = r = 0;
       continue;
     }
-    if (quality && (*quality)[i] < 48) {
+    if (quality && (*quality)[i] < 33 + min_quality) {
       valid = 0;
       f = r = 0;
       continue;
@@ -213,7 +213,7 @@ void build_flanks(const char *markers, const char *sequences, const char *dest) 
 
 void count(const char *path, const char *left, const char *right,
            const char *dest, const char *mapping, uint64_t requested,
-           const char *phase_file, const char *flank_file) {
+           const char *phase_file, const char *flank_file, const char *intron_file) {
   unsigned maxid = 0;
   auto index = load(path, maxid);
   unordered_map<uint64_t, unsigned> flanks;
@@ -228,6 +228,12 @@ void count(const char *path, const char *left, const char *right,
     if (!input.eof() || flanks.empty())
       throw runtime_error("cannot load genomic marker table");
   }
+  unsigned ctrl_max = 0;
+  Index introns;
+  if (intron_file && ifstream(intron_file).peek() != EOF)
+    introns = load(intron_file, ctrl_max);
+  array<uint64_t, 11> intron_fragments{};
+  vector<uint64_t> ctrl_count(ctrl_max + 1);
   vector<uint64_t> counts(maxid + 1);
   // Collapse identical marker observations across fragments. Keep each paired
   // fragment together so overlapping windows cannot become separate votes.
@@ -265,6 +271,8 @@ void count(const char *path, const char *left, const char *right,
     filter[key & (filter.size() - 1)] = 1;
     marker.weight = 1.0 / __builtin_popcountll(marker.membership);
   }
+  for (const auto &[key, marker] : introns)
+    filter[key & (filter.size() - 1)] |= 2;
   Fastq a(left);
   unique_ptr<Fastq> b;
   if (string(right) != "-")
@@ -294,9 +302,18 @@ void count(const char *path, const char *left, const char *right,
       break;
     ++pairs;
     hits.clear();
+    unsigned ctrl_mask = 0;
     auto hit = [&](uint64_t key) {
-      if (!filter[key & (filter.size() - 1)])
-        return;
+      const auto flags = filter[key & (filter.size() - 1)];
+      if (flags & 2) {
+        auto c = introns.find(key);
+        if (c != introns.end()) {
+          auto [gene, id] = c->second.labels.front();
+          ctrl_mask |= (1u << gene);
+          ++ctrl_count[id];
+        }
+      }
+      if (!(flags & 1)) return;
       auto it = index.find(key);
       if (it != index.end())
         hits.push_back(&it->second);
@@ -304,6 +321,8 @@ void count(const char *path, const char *left, const char *right,
     words(s1, &q1, hit);
     if (b)
       words(s2, &q2, hit);
+    if (ctrl_mask && !(ctrl_mask & (ctrl_mask - 1)))
+      ++intron_fragments[__builtin_ctz(ctrl_mask)];
     if (hits.empty()) {
       write_row(x, ".", "NO_MARKER", 0, 0);
       continue;
@@ -321,7 +340,7 @@ void count(const char *path, const char *left, const char *right,
         mask &= mask - 1;
       }
     }
-    const bool check_flanks = !flanks.empty() && (any & (15ULL << 7));
+    const bool check_flanks = !flanks.empty() && (intron_file || (any & (15ULL << 7)));
     unsigned winner = 0;
     double first = 0, second = 0;
     while (any) {
@@ -404,6 +423,13 @@ void count(const char *path, const char *left, const char *right,
   flush_signatures();
   for (unsigned g = 0; g < panel.size(); ++g)
     out << "#assigned." << panel[g] << '\t' << assigned[g] << '\n';
+  for (unsigned g = 0; g < panel.size(); ++g)
+    if (intron_file)
+      out << "#intron_fragments." << panel[g] << '\t' << intron_fragments[g] << '\n';
+  for (const auto &[key, m] : introns) {
+    auto [g, id] = m.labels.front();
+    out << "#intron_marker." << panel[g] << "." << id << '\t' << ctrl_count[id] << '\n';
+  }
   out << "#pairs\t" << pairs << "\n#matched\t" << matched << '\n';
   for (unsigned i = 1; i < counts.size(); ++i)
     if (counts[i])
@@ -413,15 +439,64 @@ void count(const char *path, const char *left, const char *right,
   if (!out.flush())
     throw runtime_error("cannot write counts");
 }
+// Second pass for four-field typing. Count both mates as one signature.
+// Keep markers from the same gene together even across a mate boundary.
+void contrast(const char *path, const char *left, const char *right,
+              const char *dest, unsigned limit) {
+  unsigned maxid = 0;
+  auto index = load(path, maxid);
+  vector<bool> filter(1U << 22);
+  for (const auto &entry : index)
+    filter[entry.first & (filter.size()-1)] = true;
+  Fastq a(left);
+  unique_ptr<Fastq> b;
+  if (string(right) != "-") b = make_unique<Fastq>(right);
+  ofstream out(dest);
+  if (!out) throw runtime_error("cannot write contrast counts");
+  string x, y, s1, s2, q1, q2;
+  vector<unsigned> ids;
+  map<vector<unsigned>, uint64_t> counts;
+  auto flush = [&]() {
+    for (const auto &[key, count] : counts) {
+      out << count;
+      for (unsigned id : key) out << '\t' << id;
+      out << '\n';
+    }
+    counts.clear();
+  };
+  auto hit = [&](uint64_t key) {
+    if (!filter[key & (filter.size()-1)]) return;
+    auto it = index.find(key);
+    if (it != index.end()) ids.push_back(it->second.labels.front().second);
+  };
+  for (;;) {
+    bool ra = a.read(x, s1, q1), rb = b ? b->read(y, s2, q2) : ra;
+    if (ra != rb || (ra && b && x != y)) throw runtime_error("FASTQ mate mismatch");
+    if (!ra) break;
+    ids.clear();
+    words(s1, &q1, hit, 20);
+    if (b) words(s2, &q2, hit, 20);
+    if (none_of(ids.begin(), ids.end(), [=](unsigned id) {return id <= limit;})) continue;
+    sort(ids.begin(), ids.end());
+    ids.erase(unique(ids.begin(), ids.end()), ids.end());
+    ++counts[ids];
+    if (counts.size() >= 131072) flush();
+  }
+  flush();
+  if (!out.flush()) throw runtime_error("contrast output failed");
+}
+
 int main(int argc, char **argv) {
   try {
-    if (argc == 5 && string(argv[1]) == "screen")
+    if (argc == 7 && string(argv[1]) == "contrast")
+      contrast(argv[2], argv[3], argv[4], argv[5], stoul(argv[6]));
+    else if (argc == 5 && string(argv[1]) == "screen")
       screen(argv[2], argv[3], argv[4]);
     else if (argc == 5 && string(argv[1]) == "flanks")
       build_flanks(argv[2], argv[3], argv[4]);
-    else if ((argc == 9 || argc == 10) && string(argv[1]) == "count")
+    else if ((argc >= 9 && argc <= 11) && string(argv[1]) == "count")
       count(argv[2], argv[3], argv[4], argv[5], argv[6], stoull(argv[7]),
-            argv[8], argc == 10 ? argv[9] : nullptr);
+            argv[8], argc >= 10 ? argv[9] : nullptr, argc == 11 ? argv[10] : nullptr);
     else
       throw runtime_error("usage: evapipe-kmers screen WINDOWS BACKGROUND OUT "
                           "| count MARKERS R1 R2 OUT");
