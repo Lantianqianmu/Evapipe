@@ -3,7 +3,7 @@ CXXFLAGS ?= -O3
 .PHONY: all test
 all: bin/evapipe-confirm bin/evapipe-kmers bin/evapipe-pairfit.so
 
-bin/evapipe-kmers: src/markers.cpp
+bin/evapipe-kmers: src/markers.cpp src/genomic.hpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 $< $(LDFLAGS) -lz -o $@
 
 bin/evapipe-pairfit.so: src/pairfit.cpp

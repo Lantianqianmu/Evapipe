@@ -76,5 +76,5 @@ class PairSearch(unittest.TestCase):
             lane = d / "counts"
             lane.write_text("%1,2,3\t12\n%1,4\t7\n%1,2,3,4\t50\n%1\t90\n")
             for pair, expected in [([a,b], (12,7)), ([b,a], (7,12))]:
-                support = unique_support(d, panel, {"DPB1": pair}, [lane], d, {})
+                support = unique_support(d, panel, {"DPB1": pair}, [lane], d)
                 self.assertEqual(support["DPB1"], expected)

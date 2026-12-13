@@ -68,21 +68,14 @@ def marker_combinations(model, final, files, out):
             model.count(files, out, whole=True).items()}
 
 
-def review(index, panel, primary, updates, single, files, out, metrics):
+def review(index, panel, primary, updates, files, out, metrics):
     """Rebuild competition after every withdrawal. Linkage is annotated later."""
     model = FragmentComparisons(index, panel, [])
     flags = {g: list(updates.get(g, ([], None, []))[2]) for g in primary}
     final = {}
     for g, original in primary.items():
         pair = updates[g][0] if g in updates else original
-        if g in single:
-            pair = [group[0] for group in single[g]["groups"]]
-            flags[g] = ["SINGLE_EXON_MARKER_COMBINATION"]
-        elif single and g in ACCESSORY:
-            if pair:
-                flags[g] = ["LOW_SINGLE_EXON_SUPPORT"]
-            pair = []
-        elif metrics["assigned." + g] < 5:
+        if metrics["assigned." + g] < 5:
             pair = []
             flags[g].append("LOW_LOCUS_FRAGMENT_SUPPORT")
         final[g] = pair
@@ -91,7 +84,7 @@ def review(index, panel, primary, updates, single, files, out, metrics):
         model.tests.clear()
         model.features.clear()
         for g, pair in final.items():
-            if g not in single and len(pair) == 2:
+            if len(pair) == 2:
                 model.add(*pair)
         votes = model.count(files, out) if model.tests else {}
         changed = False
@@ -111,7 +104,7 @@ def review(index, panel, primary, updates, single, files, out, metrics):
         for (a, b, _), values in votes.items():
             print(a.split("*")[0], a, b, "FINAL", *values, sep="\t", file=f)
     whole = marker_combinations(model, final, files, out)
-    unique = unique_support(index, panel, final, files, out, single)
+    unique = unique_support(index, panel, final, files, out)
     reviewed = {}
     with (out / "marker_evidence.tsv").open("w") as file:
         writer = csv.writer(file, delimiter="\t", lineterminator="\n")
@@ -121,26 +114,16 @@ def review(index, panel, primary, updates, single, files, out, metrics):
                          "covered_intron_markers", "indexed_intron_markers"])
         for g, pair in final.items():
             support = votes.get((*pair, None)) if len(pair) == 2 else None
-            if g in single:
-                entry = single[g]
-                exclusive = entry["support"]
-                x, y = (exclusive + [0])[:2]
-                shared = entry["explained"] - sum(exclusive)
-                discordant = entry["total"] - entry["explained"]
-                gain = entry["explained"] - entry["single_count"]
-            else:
-                x, y, shared, discordant = whole.get(g, (0, 0, 0, 0))
-                gain = min(x, y)
-                if set(primary[g]) != set(pair) and g in updates:
-                    flags[g].append("FRAGMENT_REFINED")
+            x, y, shared, discordant = whole.get(g, (0, 0, 0, 0))
+            gain = min(x, y)
+            if set(primary[g]) != set(pair) and g in updates:
+                flags[g].append("FRAGMENT_REFINED")
             explained = x + y + shared
             total = explained + discordant
             if pair and (explained < 5 or explained <= discordant or (len(pair) == 2 and gain < 5)):
                 flags[g].append("WEAK_MARKER_COMBINATION")
-            if g in single and whole.get(g, (0, 0, 0, 0))[:3] == (0, 0, 0):
-                flags[g].append("CROSS_LOCUS_AMBIGUITY")
             reviewed[g] = pair, support[:2] if support else None, flags[g]
-            writer.writerow([g, "single_exon" if g in single else "standard",
+            writer.writerow([g, "standard",
                              *(pair + ["", ""])[:2], metrics.get("signal_exons." + g, ""),
                              x, y, shared, discordant, round(explained / total, 5) if total else "",
                              gain, metrics.get("intron_fragments." + g, ""),

@@ -17,7 +17,6 @@ from statistics import median
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fragment_fit import refine_calls
 from final_review import ACCESSORY, linkage_flags, review
-from marker_fit import single_exon_candidates
 
 
 def allele_key(label):
@@ -356,24 +355,9 @@ def run(index, files, out, sample, genes):
         refinements, ambiguities = refine_calls(
             index, panel, primary, sensitive, counts, catalog, files, out, metrics
         )
-    exon_calls = {}
-    if has_signatures and needed.intersection(ACCESSORY):
-        exon_calls = single_exon_candidates(index, panel, counts, files, catalog)
-    if exon_calls:
-        with (out / "fragment_evidence.tsv").open("a") as evidence:
-            for g, entry in exon_calls.items():
-                groups, support = entry["groups"], entry["support"]
-                print(
-                    g,
-                    groups[0][0],
-                    groups[1][0] if len(groups) == 2 else "",
-                    f"SINGLE_EXON_{entry['exon']}",
-                    support[0],
-                    support[1] if len(support) == 2 else 0,
-                    entry["total"] - sum(support),
-                    sep="\t",
-                    file=evidence,
-                )
+        from combination_fit import rerank
+        rerank(index, panel, results, primary, sensitive, refinements, ambiguities,
+               files, out, metrics)
 
     for g in results:
         w, rows = panel[g]
@@ -384,7 +368,7 @@ def run(index, files, out, sample, genes):
         sites = [metrics.pop(k) for k in list(metrics) if k.startswith("intron_marker." + g + ".")]
         metrics["indexed_intron_markers." + g] = len(sites)
         metrics["covered_intron_markers." + g] = sum(n >= 5 for n in sites)
-    refinements, final, unique = review(index, panel, primary, refinements, exon_calls,
+    refinements, final, unique = review(index, panel, primary, refinements,
                                         files, out, metrics)
     linkage = linkage_flags(final.get("DRB1", []),
                             {g: final[g] for g in ACCESSORY if g in final})
@@ -401,7 +385,6 @@ def run(index, files, out, sample, genes):
         "status",
         "alternatives_1",
         "alternatives_2",
-        "exon_compatible_fragments",
         "unique_reads_1",
         "unique_reads_2",
     ]
@@ -425,21 +408,13 @@ def run(index, files, out, sample, genes):
             if g in refinements:
                 chosen, counts_pair, tags = refinements[g]
                 status.extend(tags)
-                if g not in exon_calls and chosen and chosen != primary[g] and "evaluate" in r:
+                if chosen and chosen != primary[g] and "evaluate" in r:
                     report_score, alternatives = r["evaluate"](chosen)
                 elif not chosen:
                     alternatives = []
                 if len(chosen) == 2 and counts_pair and sum(counts_pair):
                     minor_fraction = round(min(counts_pair) / sum(counts_pair), 4)
-            if g in exon_calls:
-                entry = exon_calls[g]
-                alternatives = entry["groups"]
-                chosen = [group[0] for group in alternatives]
-                report_score = round(100 * entry["explained"] / entry["total"], 3)
-                support = entry["support"]
-                if len(support) == 2:
-                    minor_fraction = round(min(support) / sum(support), 4)
-            if g not in exon_calls and chosen:
+            if chosen:
                 alternatives = [
                     list(dict.fromkeys([name, *ambiguities.get((g, name), ()), *group]))
                     for name, group in zip(chosen, alternatives)
@@ -450,15 +425,14 @@ def run(index, files, out, sample, genes):
                 )
             if any(len(group) > 1 for group in alternatives):
                 status.append("AMBIGUOUS_TYPE")
-            if chosen and not r["informative_windows"] and g not in exon_calls:
+            if chosen and not r["informative_windows"]:
                 status.append("REFERENCE_ONLY")
-            if g in ACCESSORY and not exon_calls:
+            if g in ACCESSORY:
                 status.extend(flags)
             if g in linkage:
                 status.append(linkage[g])
             writer.writerow(
                 dict(
-                    exon_compatible_fragments=exon_calls.get(g, {}).get("total", ""),
                     unique_reads_1=unique[g][0] if g in unique else "",
                     unique_reads_2=unique[g][1] if g in unique else "",
                     sample=sample,

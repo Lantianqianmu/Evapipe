@@ -139,17 +139,14 @@ class FragmentComparisons:
             spec.unlink(missing_ok=True)
 
 
-def unique_support(index, panel, final, files, out, exon_calls):
+def unique_support(index, panel, final, files, out):
     """Count unopposed fragments only for the actual reported pair."""
     model = FragmentComparisons(index, panel, [a for pair in final.values() for a in pair])
     unique = {}
     for gene, pair in final.items():
         if len(pair) != 2:
             continue
-        if gene in exon_calls:
-            unique[gene] = exon_calls[gene]["support"]
-        else:
-            model.add(*pair)
+        model.add(*pair)
     if model.tests:
         votes = model.count(files, out, exclusive=True)
         with (out / "fragment_evidence.tsv").open("a") as f:

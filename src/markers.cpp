@@ -340,7 +340,7 @@ void count(const char *path, const char *left, const char *right,
         mask &= mask - 1;
       }
     }
-    const bool check_flanks = !flanks.empty() && (intron_file || (any & (15ULL << 7)));
+    const bool check_flanks = !flanks.empty();
     unsigned winner = 0;
     double first = 0, second = 0;
     while (any) {
@@ -486,9 +486,14 @@ void contrast(const char *path, const char *left, const char *right,
   if (!out.flush()) throw runtime_error("contrast output failed");
 }
 
+#include "genomic.hpp"
 int main(int argc, char **argv) {
   try {
-    if (argc == 7 && string(argv[1]) == "contrast")
+    if (argc == 5 && string(argv[1]) == "genomic-screen")
+      genomic::screen(argv[2],argv[3],argv[4]);
+    else if (argc == 7 && string(argv[1]) == "genomic-scan")
+      genomic::scan(argv[2],argv[3],argv[4],argv[5],stoul(argv[6]));
+    else if (argc == 7 && string(argv[1]) == "contrast")
       contrast(argv[2], argv[3], argv[4], argv[5], stoul(argv[6]));
     else if (argc == 5 && string(argv[1]) == "screen")
       screen(argv[2], argv[3], argv[4]);

@@ -1,11 +1,11 @@
 package:
   name: evapipe
-  version: 0.8.0
+  version: 0.9.0
 source:
   path: ..
   use_gitignore: true
 build:
-  number: 1
+  number: 0
   script:
     file: build.sh
 requirements:
@@ -18,13 +18,13 @@ requirements:
     - libzlib
 tests:
   - script:
-      - test "$(evapipe --version)" = "evapipe 0.8.0"
+      - test "$(evapipe --version)" = "evapipe 0.9.0"
       - evapipe genotype --help
       - evapipe index --help
       - test -x "$PREFIX/share/evapipe/bin/evapipe-kmers"
       - test -s "$PREFIX/share/evapipe/bin/evapipe-pairfit.so"
       - test -x "$PREFIX/share/evapipe/bin/evapipe-confirm"
-      - test -s "$PREFIX/share/evapipe/bin/marker_fit.py"
+      - test -s "$PREFIX/share/evapipe/bin/combination_fit.py"
       - test -s "$PREFIX/share/evapipe/bin/final_review.py"
       - test -s "$PREFIX/share/evapipe/bin/genomic_index.py"
       - test -s "$PREFIX/share/evapipe/data/introns.tsv"

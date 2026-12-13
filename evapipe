@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 BASE = Path(__file__).resolve().parent
 TOOLS = (
     BASE / "bin"
@@ -109,7 +109,8 @@ def genotype_stage(args, parser, tmp, stage, sample, start):
                 aln if not args.calls_only else "-",
                 str(mask),
                 index / "phase.tsv",
-                *([index / "flanks.tsv", index / "introns.tsv"] if supplemental else []),
+                *([index / "flanks.tsv"] if supplemental else []),
+                *([index / "introns.tsv"] if supplemental and args.fields == 4 else []),
             ],
             check=True,
         )

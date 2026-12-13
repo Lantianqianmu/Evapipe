@@ -75,120 +75,182 @@ def substitutions(sequences, groups, width=1):
 
 
 def screen(models, tmp, scanner):
-    """Require locus-specific sequence independent of which SNP state wins."""
-    raw, screened = tmp / "raw.tsv", tmp / "screened.tsv"
-    sites, markers = [], {}
-    copies = Counter()
+    """Extend reciprocal seeds symmetrically and screen both strands at every locus."""
+    sites, probes, anchors = {}, {}, {}
+    raw = tmp / "raw.tsv"
     with raw.open("w") as dst:
-        for gene, (names, groups, seqs) in models.items():
-            # Several overlapping windows may encode the same haplotype.
-            # Count the observation once, irrespective of marker multiplicity.
-            for states, diagnostic in itertools.chain(substitutions(seqs, groups),
-                                                        substitutions(seqs, groups, 5)):
-                ids = []
-                for word, match in states.items():
-                    key = min(word, word.translate(RC)[::-1])
-                    copies[key] += 1
-                    i = len(markers) + 1
-                    markers[i] = (gene, match, sum(states.values()), diagnostic, key)
-                    ids.append(i)
-                    print(key, gene, i, sep="\t", file=dst)
-                sites.append(ids)
-    if not markers:
-        return {}, 0
-    limit = len(markers)
-    anchors = {}
-    with raw.open("a") as dst:
-        for gene, (_, _, seqs) in models.items():
-            # Sample invariant words by sequence, independently of offsets in
-            # truncated references. Exclude the SNP probes themselves.
-            words = defaultdict(int)
-            for i, seq in enumerate(seqs):
-                bit = 1 << i
-                for pos in range(len(seq)-24):
-                    if seq[pos] != "A":
-                        continue
-                    word = seq[pos:pos+25]
-                    key = min(word, word.translate(RC)[::-1])
-                    if key not in copies:
-                        words[key] |= bit
-            for key, mask in words.items():
-                if mask.bit_count() < 2 or set(key) - set("ACGT"):
+        for gidx, (gene, (_, groups, seqs)) in enumerate(models.items()):
+            contrasts = list(itertools.chain(substitutions(seqs, groups),
+                                             substitutions(seqs, groups, 5)))
+            if not any(diag for _, diag in contrasts):
+                continue
+            seeds = Counter(w for states, _ in contrasts for w in states)
+            contexts = defaultdict(set)
+            common = None
+            for seq in seqs:
+                sample = set()
+                for i in range(len(seq)-24):
+                    w = seq[i:i+25]
+                    if w in seeds:
+                        contexts[w].add(seq[max(0,i-56):i].rjust(56, "N") +
+                                        seq[i:i+81].ljust(81, "N"))
+                    elif w[0] == "A" and not set(w) - set("ACGT"):
+                        sample.add(w)
+                common = sample if common is None else common & sample
+            for states, diag in contrasts:
+                if any(seeds[w] > 1 for w in states):
                     continue
-                idx = limit + len(anchors) + 1
-                anchors[idx] = (gene, mask, key)
-                print(key, gene, idx, sep="\t", file=dst)
-    subprocess.run([scanner, "screen", raw, tmp / "genomes.fa", screened], check=True)
-    shared = set()
-    with screened.open() as src:
-        for line in src:
-            _, _, i, mask = line.split()
-            if int(mask).bit_count() != 1:
-                shared.add(int(i))
-    # Many words have identical effects on every candidate. Assign them
-    # one ID before scanning so fragment signatures stay compact at depth.
-    keep, ids_by_effect = {}, {}
-    needs_anchor = defaultdict(set)
-    with (tmp / "probes.tsv").open("w") as dst:
-        for ids in sites:
-            if any(copies[markers[i][-1]] > 1 for i in ids):
+                sid = len(sites)
+                choices = []
+                known = sum(states.values())
+                for length, offset in ((81,28), (81,5), (81,51), (51,13), (25,0)):
+                    windows = [{s[56-offset:56-offset+length] for s in contexts[w]}
+                               for w in states]
+                    if any(not words or any(set(w)-set("ACGT") for w in words)
+                           for words in windows):
+                        continue
+                    ids = []
+                    for mask, words in zip(states.values(), windows):
+                        i = len(probes) + 1
+                        probes[i] = (gene, mask, known, diag, sid, length, gidx)
+                        ids.append(i)
+                        for word in sorted(words):
+                            print(word, i, gidx, file=dst)
+                    choices.append(ids)
+                sites[sid] = choices
+            anchors[gidx] = (gene, common)
+        limit = len(probes)
+        raw_anchors = {}
+        for gidx, (gene, words) in anchors.items():
+            for w in sorted(words):
+                i = limit + len(raw_anchors) + 1
+                raw_anchors[i] = gene, gidx
+                print(w, i, gidx, file=dst)
+    if not probes:
+        return {}, 0
+    checked = tmp / "screened.tsv"
+    subprocess.run([scanner, "genomic-screen", raw, tmp/"genomes.fa", checked], check=True)
+    masks = list(map(int, checked.read_text().splitlines()))
+    keep = {}
+    need_anchor = set()
+    for options in sites.values():
+        lengths = set()
+        for ids in options:
+            length = probes[ids[0]][5]
+            if length in lengths:
                 continue
-            anchored = not shared.isdisjoint(ids)
+            shared = any(masks[i].bit_count() != 1 for i in ids)
+            if shared and length != 25:
+                continue
+            lengths.add(length)
             for i in ids:
-                gene, matches, known, diagnostic, word = markers[i]
-                if anchored:
-                    needs_anchor[gene].add(known)
-                effect = (gene, matches, known, diagnostic, anchored)
-                label = ids_by_effect.setdefault(effect, i)
-                print(word, gene, label, sep="\t", file=dst)
-                keep[label] = effect
-        for idx, (gene, mask, key) in anchors.items():
-            if idx in shared or gene not in needs_anchor:
-                continue
-            covered = frozenset(m for m in needs_anchor[gene] if m & mask == m)
-            if covered:
-                effect = (gene, covered, 0, False, False)
-                label = ids_by_effect.setdefault(effect, idx)
-                print(key, gene, label, sep="\t", file=dst)
-                keep[label] = effect
+                keep[i] = (*probes[i], shared)
+                if shared:
+                    need_anchor.add(probes[i][6])
+    with raw.open() as src, (tmp/"probes.tsv").open("w") as dst:
+        for line in src:
+            w, i, gidx = line.split()
+            i, gidx = int(i), int(gidx)
+            if i in keep or (i > limit and gidx in need_anchor and masks[i].bit_count() == 1):
+                dst.write(line)
     return keep, limit
 
 
-def fragment_classes(probes, limit, args, tmp, scanner):
-    """One observation per gene per fragment, regardless of overlapping markers."""
+def fragment_classes(probes, limit, args, tmp, scanner, evidence=None):
+    """Select one window length per site and count each fragment once for phasing."""
     def scan(i):
         result = tmp / f"{i}.contrast"
-        subprocess.run([scanner, "contrast", tmp / "probes.tsv", args.fq1[i],
+        subprocess.run([scanner, "genomic-scan", tmp / "probes.tsv", args.fq1[i],
                         args.fq2[i] if args.fq2 else "-", result, str(limit)], check=True)
         return result
 
     classes = defaultdict(Counter)
     if not any(p[3] for p in probes.values()):
         return classes
+    signatures = Counter()
+    depth = Counter()
     with ThreadPoolExecutor(min(args.threads, len(args.fq1))) as pool:
         for path in pool.map(scan, range(len(args.fq1))):
             with path.open() as src:
                 for line in src:
-                    n, *ids = map(int, line.split())
-                    by_gene = {}
-                    anchors = defaultdict(set)
-                    for i in reversed(ids):
-                        gene, match, known, diagnostic, anchored = probes[i]
-                        if i > limit:
-                            anchors[gene].update(match)
-                            continue
-                        if anchored and known not in anchors[gene]:
-                            continue
-                        yes, no, informative = by_gene.get(gene, (-1, 0, False))
-                        by_gene[gene] = (yes & match, no | (known ^ match),
-                                         informative or diagnostic)
-                    for gene, (yes, no, informative) in by_gene.items():
-                        if informative and yes:
-                            classes[gene][yes, no] += n
+                    n, *hits = map(int, line.split())
+                    signatures[tuple(hits)] += n
+    for hits, n in signatures.items():
+        for i in hits:
+            if i <= limit:
+                depth[probes[i][4:6]] += n
+    lengths = {}
+    for (sid, length), n in depth.items():
+        # Prefer long locus-specific context once enough fragments span it.
+        rank = (n >= 10, length if n >= 10 else n, length)
+        lengths[sid] = max(lengths.get(sid, ()), rank)
+    selected = {i: p for i, p in probes.items() if lengths.get(p[4], (0,))[-1] == p[5]}
+    votes = Counter()
+    for hits, n in signatures.items():
+        obs = {}
+        for i in hits:
+            if i not in selected:
+                continue
+            gene, mask, known, diag, sid, length, gidx, shared = selected[i]
+            if shared and limit + 1 + gidx not in hits:
+                continue
+            obs[sid] = i if sid not in obs else None
+        by_gene = {}
+        for i in obs.values():
+            if i is None:
+                continue
+            votes[i] += n
+            gene, mask, known, diag = selected[i][:4]
+            yes, no, informative = by_gene.get(gene, (-1, 0, False))
+            by_gene[gene] = yes & mask, no | (known ^ mask), informative or diag
+        for gene, (yes, no, informative) in by_gene.items():
+            if informative and yes:
+                classes[gene][yes, no] += n
+    if evidence is not None:
+        sites = defaultdict(list)
+        for i, (gene, mask, known, diag, sid, length, _, shared) in selected.items():
+            if diag and not shared:
+                sites[gene, sid, length].append((mask, votes[i]))
+        for (gene, sid, length), states in sites.items():
+            evidence[gene].append((sid, length, states))
     return classes
 
 
-def infer(names, groups, classes):
+def dosage(names, sites):
+    """Return contradictory pair masks for well-supported local genotype contrasts."""
+    import math
+    forbidden = [0] * len(names)
+    informative = 0
+    for sid, length, states in sites:
+        if length < 51 or len(states) < 2:
+            continue
+        ordered = sorted(states, key=lambda x: -x[1])
+        (a, x), (b, y) = ordered[:2]
+        total = x+y
+        if total < 20 or sum(n for _, n in ordered[2:]) > 0.03 * total:
+            continue
+        # Effective depth is capped to limit the influence of PCR duplication.
+        # Compare a 0.5% error model to an imbalanced two-copy model.
+        fraction = max(0.12, y / total)
+        llr = (y * math.log(fraction / 0.005) +
+               x * math.log((1-fraction) / 0.995)) * min(1, 100/total)
+        if llr <= -math.log(100) and y/total <= 0.02:
+            allowed = (a, a)
+        elif llr >= math.log(100) and y >= 5 and y/total >= 0.08:
+            allowed = (a, b)
+        else:
+            continue
+        informative += 1
+        known = sum(mask for mask, _ in states)
+        for i in range(len(names)):
+            bit = 1 << i
+            if known & bit:
+                partner = allowed[1] if allowed[0] & bit else allowed[0] if allowed[1] & bit else 0
+                forbidden[i] |= known & ~partner
+    return forbidden, informative
+
+
+def infer(names, groups, classes, forbidden=None):
     """Score the union of supported signatures for each unordered genotype."""
     # Rows missing a flank can neither support nor contradict that observation.
     yes, no = [], []
@@ -210,6 +272,8 @@ def infer(names, groups, classes):
     else:
         combos = itertools.combinations_with_replacement(slots[0], 2)
     for i, j in combos:
+        if forbidden and forbidden[i] & (1 << j):
+            continue
         support = yes[i] | yes[j]
         if len(groups) == 1 and i != j:
             x, y = weight(yes[i] & no[j]), weight(yes[j] & no[i])
@@ -219,6 +283,8 @@ def infer(names, groups, classes):
         pairs.append((weight(support), pair, support, no[i] & no[j]))
     # A candidate must defeat every alternative leading to a different call.
     # Partial records stay in contention when no opposing sequence is known.
+    if not pairs:
+        return [], 0, 0, 0, ""
     best = max(pairs, key=lambda p: (p[0], -len(p[1])))
     _, winner, hits, conflicts = best
     retained = []
@@ -285,12 +351,13 @@ def refine_four(source, stage, tmp, args, scanner, metrics):
         if len(names) > len(parents):
             models[row["gene"]] = (names, groups, seqs)
     probes, limit = screen(models, tmp, scanner)
-    classes = fragment_classes(probes, limit, args, tmp, scanner)
+    evidence = defaultdict(list)
+    classes = fragment_classes(probes, limit, args, tmp, scanner, evidence)
     status_by_gene = {}
     with (stage / "four_field.tsv").open("w") as audit:
         print("gene", "coding_allele_1", "coding_allele_2", "genomic_records",
               "tested_pairs", "retained_pairs", "informative_fragments",
-              "best_explained", "result", "retained_alleles", "intron_fragments", "covered_intron_markers", "indexed_intron_markers", sep="\t", file=audit)
+              "best_explained", "result", "retained_alleles", "intron_fragments", "covered_intron_markers", "indexed_intron_markers", "dosage_sites", "long_sites", sep="\t", file=audit)
         for row in rows:
             gene = row["gene"]
             a, b = row["allele_1"], row["allele_2"]
@@ -299,15 +366,17 @@ def refine_four(source, stage, tmp, args, scanner, metrics):
                 continue
             n = sum(len(references[x]) for x in (a, b) if x)
             observed = sum(classes[gene].values())
-            tested = retained = explained = 0
+            tested = retained = explained = informative = 0
             survivors = ""
             flag = blocked[gene] or "NO_CONTRAST"
             if gene in models:
                 names, groups, _ = models[gene]
                 flag = "NO_COVERAGE"
                 if observed:
-                    decision, retained, tested, explained, survivors = infer(names, groups, classes[gene])
-                    flag = "UNRESOLVED"
+                    forbidden, informative = dosage(names, evidence[gene])
+                    decision, retained, tested, explained, survivors = infer(
+                        names, groups, classes[gene], forbidden)
+                    flag = "UNRESOLVED" if tested else "DOSAGE_CONFLICT"
                     if any(n.count(":") == 3 for n in decision):
                         row["allele_1"] = decision[0]
                         row["allele_2"] = decision[1] if len(decision) == 2 else ""
@@ -323,6 +392,7 @@ def refine_four(source, stage, tmp, args, scanner, metrics):
             print(gene, a, b, n, tested, retained, observed, explained, flag, survivors,
                   *(metrics.get(k + "." + gene, 0) for k in
                     ("intron_fragments", "covered_intron_markers", "indexed_intron_markers")),
+                  informative, sum(length > 25 for _, length, _ in evidence[gene]),
                   sep="\t", file=audit)
     with (stage / "marker_evidence.tsv").open() as src:
         annotate_genomic_linkage(rows, csv.DictReader(src, delimiter="\t"))

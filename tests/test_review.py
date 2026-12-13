@@ -8,16 +8,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 from final_review import annotate_genomic_linkage, review
 from four_field import intron_gate, substitutions
-from marker_fit import single_signal_exon
 
 
 class ReviewTest(unittest.TestCase):
-    def test_exon_signal_is_pooled_across_drb(self):
-        panel = {"DRB1": (["2.12", "3.12"], [("DRB1*01:01", (1, 2))]),
-                 "DRB4": (["2.12", "3.12"], [("DRB4*01:01", (3, 4))])}
-        self.assertEqual(single_signal_exon(panel, Counter({1: 10, 4: 4})), 2)
-        self.assertIsNone(single_signal_exon(panel, Counter({1: 10, 4: 5})))
-
     def test_intron_gate_is_locus_specific(self):
         m = {"indexed_intron_markers.A": 10, "covered_intron_markers.A": 1,
              "intron_fragments.A": 10000}
@@ -32,7 +25,7 @@ class ReviewTest(unittest.TestCase):
         self.assertFalse(list(substitutions(seqs, [3])))
         self.assertEqual(list(substitutions(seqs, [3], 5)), [({seqs[0]: 1, seqs[1]: 2}, True)])
 
-    def test_single_exon_locus_competes_before_final_review(self):
+    def test_updated_locus_competes_before_final_review(self):
         with tempfile.TemporaryDirectory() as name:
             d = Path(name)
             (d / "markers.tsv").write_text("".join(
@@ -44,11 +37,9 @@ class ReviewTest(unittest.TestCase):
             lane.write_text("%1,2\t60\n%1,3\t30\n")
             original = {"A":[a,b], "DRB3":[]}
             metrics = Counter({"assigned.A":90, "assigned.DRB3":30})
-            before = review(d, panel, original, {}, {}, [lane], d, metrics)
+            before = review(d, panel, original, {}, [lane], d, metrics)
             self.assertEqual(before[1]["A"], [a,b])
-            single = {"DRB3": dict(groups=[[c]],support=[30],total=30,
-                                   explained=30,single_count=30)}
-            after = review(d, panel, original, {}, single, [lane], d, metrics)
+            after = review(d, panel, original, {"DRB3": ([c], None, [])}, [lane], d, metrics)
             self.assertEqual(after[1], {"A":[a], "DRB3":[c]})
             self.assertIn("LOW_SECOND_FRAGMENT_SUPPORT", after[0]["A"][2])
             self.assertNotIn("A", after[2])

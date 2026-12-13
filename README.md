@@ -1,4 +1,4 @@
-# Evapipe 0.8.0
+# Evapipe 0.9.0
 
 Evapipe types HLA genes from single-end or paired-end FASTQ reads from fragmented genomic DNA amplicons. The default panel is A, B, C, DPA1, DPB1, DQA1, DQB1, DRB1, DRB3, DRB4, and DRB5. Calls default to three fields. Use `--fields 4` for experimental genomic refinement. Each run reports the genotype, fragment counts, and diagnostic evidence.
 
@@ -10,7 +10,7 @@ The Git checkout contains source and the Conda recipe. Build from source below o
 
 ```bash
 conda create -n evapipe --override-channels \
-  -c file:///absolute/path/to/dist -c conda-forge evapipe=0.8.0
+  -c file:///absolute/path/to/dist -c conda-forge evapipe=0.9.0
 conda activate evapipe
 evapipe --version
 ```
@@ -35,10 +35,10 @@ make test
 | Candidate scoring and reporting | [bin/evapipe-fit](bin/evapipe-fit) | Edit the script and rerun `./evapipe genotype`. |
 | Native allele-pair scoring | [src/pairfit.cpp](src/pairfit.cpp) | `make bin/evapipe-pairfit.so` |
 | Fragment confirmation | [bin/fragment_fit.py](bin/fragment_fit.py), [src/confirm.cpp](src/confirm.cpp) | Edit the Python model directly and run `make bin/evapipe-confirm` after changing the C++ code. |
-| Single-exon DRB marker combinations | [bin/marker_fit.py](bin/marker_fit.py) | Edit the module and rerun `./evapipe genotype`. |
+| Ambiguous coding pairs | [bin/combination_fit.py](bin/combination_fit.py) | Edit the module and rerun `./evapipe genotype`. |
 | Common final review | [bin/final_review.py](bin/final_review.py), [src/confirm.cpp](src/confirm.cpp) | Rebuild the native confirmation tool after editing C++. |
 | Genomic flanks and intron controls | [bin/genomic_index.py](bin/genomic_index.py), [data/introns.tsv](data/introns.tsv) | Rebuild the index after editing the module or coordinates. |
-| Genomic subtype resolution | [bin/four_field.py](bin/four_field.py), [src/markers.cpp](src/markers.cpp) | Edit the model directly. Run `make bin/evapipe-kmers` after changing the C++ scanner. |
+| Genomic subtype resolution | [bin/four_field.py](bin/four_field.py), [src/genomic.hpp](src/genomic.hpp), [src/markers.cpp](src/markers.cpp) | Edit the model directly. Run `make bin/evapipe-kmers` after changing the C++ scanner. |
 | Local and Conda builds | [Makefile](Makefile), [recipe/recipe.yaml](recipe/recipe.yaml), [recipe/build.sh](recipe/build.sh) | Build from the checkout or create a new package with the command below. |
 
 The Conda package contains the Python scripts and modules, the boundary data, and the compiled native components. Use the checkout to edit the C++ sources and rebuild. The package build compiles the same C++ sources as Make.
@@ -92,7 +92,11 @@ A standard automatically downloaded index already includes the genomic archive. 
 
 **Interpretation.** Four-field refinement is experimental and conditional on the coding representatives. It preserves both coding calls in `coding_allele_1` and `coding_allele_2` and writes the most specific supported representatives to `allele_1` and `allele_2`. It can split one coding representative into two different fourth-field alleles. A three-field allele can remain beside a four-field allele. The existing score, alternatives, minor fraction, fragment evidence and exclusive support columns still describe the coding fit. In particular, empty coding support counts are expected when a single coding type splits into two genomic subtypes.
 
-**Method.** Evapipe selects full genomic records matching the reported coding groups. It constructs 25-base contrasts with the same 12 flanking bases on either side of a substitution. It also tests a five-base core with ten bases on each side for clusters with at least two variable positions. Both allelic states must be represented. For a state shared with another locus, both directions of the comparison require a separate locus-specific anchor on the same fragment, shared by the records carrying the contrast. A second FASTQ scan requires Q20 throughout each matched marker and combines both mates. Multiple observations on the same fragment contribute at most one vote per locus. A missing reference segment cannot contradict a fragment.
+**Resolution and cost.** Both modes use coding markers and genomic flanks for coding phase. Three-field mode skips intron control counting, genomic subtype selection and the extra FASTQ pass. Four-field mode only scans again if a called gene passes the control check and has a diagnostic contrast among genomic candidates. Neither mode assumes that one observed exon describes the amplicon. The specialized single-exon pathway and its calls column were removed in 0.9.0.
+
+**Genomic evidence.** Evapipe uses reciprocal 25-base seeds for isolated substitutions and clustered changes in a five-base core. For each contrast it extends all observed reference states to 81 and 51 bases where possible. It tries shifted 81-base windows when the centered window is shared with a homolog. A C++ scanner screens exact forward and reverse matches across the genomic reference. It matches both mates at Q20, deduplicates each probe per fragment and rejects opposing observations at one site. Preference goes to the longest eligible window with at least ten hits, with a depth-based fallback. Shared 25-base probes require an independent locus-specific anchor on the same fragment.
+
+**Local genotype likelihood.** Each unshared long contrast with at least 20 observations can constrain candidate pairs. The model compares a 0.5% error rate with a two-copy minor fraction fitted between 12% and 50%. It caps effective depth at 100 to limit PCR influence and requires a likelihood ratio of 100. Single-state constraints require at most 2% minor signal. Two-state constraints require five minor observations and an 8% share. A third state above 3% of the two leading counts prevents a constraint. These are heuristic parameters. A candidate lacking sequence at a tested site stays eligible. All combinations of genomic subtypes within the chosen coding groups enter the search before filtering.
 
 The model evaluates all combinations across the two coding groups. For one coding group it tests single subtypes and unordered subtype pairs, requiring at least five exclusive fragments per subtype and a minor fraction of at least 8% for a split. It ranks genotypes by the size of the union of compatible fragments. To eliminate a rival, the leading genotype must have at least five fragments incompatible with the rival, a twofold vote advantage and a lower 95% Wilson bound above one half. The fourth field is reported only where all retained genotypes agree and multiple reference records support testing the distinction. A one-group split requires a unique retained pair.
 
@@ -143,14 +147,13 @@ Start with `status`, the representative alleles and their alternatives. Then ins
 | `gene` | Requested HLA locus. There is one row per requested gene, including loci without a call. |
 | `allele_1`, `allele_2` | Representative IMGT names, up to the requested field count. A blank second field means only one distinct allele was reported. Homozygosity, allele dropout and copy number cannot be distinguished from this field alone. Both fields are blank for a no-call. |
 | `coding_allele_1`, `coding_allele_2` | With `--fields 4`, the coding calls before refinement. Use these columns to interpret support and alternatives. |
-| `score` | Percentage of weighted marker support explained by the selected profile or pair. For single-exon marker fitting it is the percentage of assignable exon fragments explained. Blank for a no-call. A score of 99 does not imply a 99% probability of correctness. |
+| `score` | Percentage of weighted marker support explained by the selected profile or pair. Blank for a no-call. A score of 99 does not imply a 99% probability of correctness. |
 | `assigned_fragments` | Fragments assigned to this gene during initial locus competition. Includes fragments shared by both alleles. Later confirmation can also use initially ambiguous fragments, so this is not a denominator for the exclusive counts. |
 | `covered_blocks` | Number of distinct exon and 25-base position bins with eligible marker depth of at least two. This describes breadth across indexed regions, not mean base depth. |
 | `phase_pairs` | Number of selected pairs of informative windows co-observed on fragments, capped at 16. Counts window pairs, not reads or phased chromosomes. |
-| `minor_fraction` | Weaker support divided by combined support for a two-allele call, from 0 to 0.5. Uses final competitive counts when available, otherwise fitted marker support or single-exon support. Blank without a pair. |
+| `minor_fraction` | Weaker support divided by combined support for a two-allele call, from 0 to 0.5. Uses final competitive counts when available, otherwise fitted marker support. Blank without a pair. |
 | `status` | `PASS` or semicolon-separated flags described below. Multiple flags can apply to one row. |
 | `alternatives_1`, `alternatives_2` | Comma-separated lists for the corresponding allele slot, including its representative where available. Additional names indicate unresolved choices for that slot. Do not count them as extra alleles. |
-| `exon_compatible_fragments` | Total assignable fragments used by single-exon marker fitting. Blank for standard fits. Some of these fragments can fit either haplotype. |
 | `unique_reads_1`, `unique_reads_2` | Exclusive fragment counts for the two reported representatives in column order. Empty when there is no measurable pairwise contrast. A measured zero is written as `0`. |
 
 For example, exclusive counts of 120 and 80 mean 200 fragments discriminate the pair. The smaller count contributes 40% of that subset. The reported `minor_fraction` can differ because the competitive count can accept a majority of conflicting markers.
@@ -164,10 +167,9 @@ For example, exclusive counts of 120 and 80 mean 200 fragments discriminate the 
 | `AMBIGUOUS_TYPE`, `UNPHASED_LOCAL_VARIANT` | Multiple compatible names remain, or a local difference cannot be assigned confidently to one chromosome. Inspect the alternatives and evidence. |
 | `REFERENCE_ONLY` | A representative was available without informative variable windows. Interpret its resolution cautiously. |
 | `FRAGMENT_REFINED`, `JOINT_PAIR_REVISED` | Fragment review changed the initial allele set, or joint review revised simultaneous proposed replacements. |
-| `GENOMIC_PHASE_SUPPORT`, `SINGLE_EXON_MARKER_COMBINATION` | A comparison had decisive genomic flank support, or the reported call came from single-exon marker fitting. |
-| `LOW_LOCUS_FRAGMENT_SUPPORT`, `LOW_SECOND_FRAGMENT_SUPPORT`, `LOW_SINGLE_EXON_SUPPORT` | Insufficient evidence for the locus, a proposed second copy, or an accessory call after single-exon fitting. Check which alleles remain in the row. |
+| `GENOMIC_PHASE_SUPPORT`, `COMBINATION_REVISED` | Genomic flanks supported a coding change, or joint fragment combinations improved the selected genotype and passed replacement checks. |
+| `LOW_LOCUS_FRAGMENT_SUPPORT`, `LOW_SECOND_FRAGMENT_SUPPORT` | Insufficient evidence for a locus or a second allele. |
 | `WEAK_MARKER_COMBINATION` | Fewer than five explained fragments, at least as many discordant as explained fragments, or fewer than five gained with a second allele. The call remains flagged. |
-| `CROSS_LOCUS_AMBIGUITY` | A single-exon fit lacks a complete winning fragment signature in the common cross-locus review. |
 | `ACCESSORY_ABSENT_OR_UNRESOLVED`, `EXCESS_ACCESSORY_LOCUS_SUPPORT`, `UNRESOLVED_ACCESSORY_MIXTURE` | The initial accessory model found no supported call, detected evidence at more than two loci, or could not resolve competing loci. |
 | `EXCESS_ACCESSORY_ALLELE_COUNT` | More than two accessory representatives after genomic splitting. Check phase, possible mixtures and locus specificity. The software retains all reported representatives. |
 | `UNEXPECTED_LINKAGE_<gene>`, `EXPECTED_LINKAGE_UNOBSERVED_<gene>`, `UNEXPECTED_LINKAGE_COPY_COUNT_<gene>` | Observed locus, missing expected locus or copy count differs from the DRB1 expectation. Linkage flags alone do not suppress calls. |
@@ -179,12 +181,12 @@ This is an audit trail of candidate comparisons. It may contain rejected candida
 | Column | Meaning |
 |---|---|
 | `gene` | Locus under review. |
-| `allele_a`, `allele_b` | Candidates being compared, in vote order. Their order can differ from the calls table. A single-exon call may have an empty second candidate. |
+| `allele_a`, `allele_b` | Candidates being compared, in vote order. Their order can differ from the calls table. |
 | `fixed_partner` | Conditioning allele or comparison mode, detailed below. |
 | `fragments_a`, `fragments_b` | Counts supporting candidates A and B under that row's comparison rule. |
-| `uninformative` | Fragments considered for the contrast that could not give a vote. For single-exon marker fitting, the remaining assignable fragments after subtracting reported support. This excludes unrelated fragments elsewhere in the library. |
+| `uninformative` | Fragments that did not provide a decisive vote in this comparison. |
 
-A blank partner compares the candidates directly. A named partner tests two replacements while holding the other allele constant. A dot denotes no named partner in a flank-based comparison. `GENOMIC/` marks genomic anchors. `JOINT/` and `JOINT_GENOMIC/` mark paired reassessment. `WITHDRAWN` records a failed pair. `FINAL` checks a retained pair after all candidate changes. `UNIQUE` counts exclusive support for a reported standard pair. `SINGLE_EXON_<number>` reports single-exon marker combinations. The same fragment can enter several comparisons, so never sum rows to estimate depth.
+A blank partner compares the candidates directly. A named partner tests two replacements while holding the other allele constant. A dot denotes no named partner in a flank-based comparison. `GENOMIC/` marks genomic anchors. `JOINT/` and `JOINT_GENOMIC/` mark paired reassessment. `WITHDRAWN` records a failed pair. `FINAL` checks a retained pair after all candidate changes. `UNIQUE` counts exclusive support for a reported standard pair. `COMBINATION` compares a candidate pair using whole signatures with shared and discordant fragments combined in the last column. `RECHECK/` tests a proposed replacement with its proposed partner. The same fragment can enter several comparisons, so never sum rows to estimate depth.
 
 ### marker_evidence.tsv
 
@@ -192,14 +194,14 @@ The table covers the internal scoring panel, which can include unrequested compe
 
 | Column | Meaning |
 |---|---|
-| `gene`, `source`, `allele_1`, `allele_2` | Locus, evidence model (`standard` or `single_exon`) and final coding representatives. |
+| `gene`, `source`, `allele_1`, `allele_2` | Locus, evidence model (`standard` for all genes) and final coding representatives. |
 | `assigned_exons` | Exon labels with at least one indexed window reaching five assigned marker counts. Competition between homologs can obscure signal. This column cannot diagnose amplification failure. |
 | `exclusive_1`, `exclusive_2`, `shared` | Fragments whose observed coding marker combination fits only one selected profile or either profile. This check uses different criteria from `unique_reads_1/2`. |
-| `discordant` | Standard mode counts winning but incomplete matches. Single-exon mode counts locus-compatible fragments unexplained by the selected profiles. |
+| `discordant` | Standard mode counts winning but incomplete matches. |
 | `explained_fraction` | Sum of exclusive and shared counts divided by that sum plus discordant counts. Blank if the denominator is zero. |
-| `gain_over_single` | Additional explained fragments over the better reported single profile. Single-exon mode compares against the best single candidate in the search. |
+| `gain_over_single` | Additional explained fragments over the better reported single profile. |
 | `intron_fragments` | Input fragments with intron controls pointing only to this locus. This does not establish allele identity. |
-| `covered_intron_markers`, `indexed_intron_markers` | Control markers with at least five observations and total indexed control markers. |
+| `covered_intron_markers`, `indexed_intron_markers` | Control markers with at least five observations and total indexed control markers. Three-field runs skip these measurements, so zero or blank values in this mode do not establish intron absence. |
 
 ### alignments.tsv.gz
 
@@ -222,20 +224,22 @@ Only `--fields 4` produces this table, including in `--calls-only` mode. Each ro
 | `gene`, `coding_allele_1`, `coding_allele_2` | Locus and original representatives before genomic refinement. |
 | `genomic_records` | Matching records loaded across the coding groups. This can be zero if no locus passed the intron check. |
 | `intron_fragments`, `covered_intron_markers`, `indexed_intron_markers` | Same control counts as in the marker evidence table. |
-| `tested_pairs` | Number of eligible genotypes after support filtering, including single-type hypotheses. |
+| `dosage_sites`, `long_sites` | Local likelihood constraints and diagnostic contrasts with a selected long window. Overlapping windows can be correlated. |
+| `tested_pairs` | Number of eligible genotypes after local likelihood and support filtering, including single-type hypotheses. |
 | `retained_pairs` | Number that the best-scoring genotype could not exclude, including the leader. Zero means no test was run. |
 | `informative_fragments` | Fragments with a discriminating genomic site and compatible observed markers. |
 | `best_explained` | Number of these fragments compatible with at least one member of the best genotype. A high count alone cannot resolve a tie. |
 | `retained_alleles` | Union of genomic allele names in the retained genotypes. The comma-separated list does not imply that every combination is compatible. |
 | `result` | `RESOLVED` for a fully extended call, `PARTIAL` for one extended slot, `UNRESOLVED` for inconclusive votes, `NO_COVERAGE` for no usable variant observations, or `NO_CONTRAST` if the genomic candidates cannot be compared. |
 
-The intron check can also return `NO_GENOMIC_REFERENCE`, `NO_INTRON_CONTROLS` or `LOW_INTRON_SUPPORT` before genotype comparisons. The calls table prefixes these result codes with `FOUR_FIELD_`. An additional `FOUR_FIELD_CONDITIONAL` highlights a fourth-field result when the original coding fit carried `AMBIGUOUS_TYPE`. Check the coding alternatives before using the longer name.
+`DOSAGE_CONFLICT` means no pair survived the joint constraints. The coding call is retained. The intron check can also return `NO_GENOMIC_REFERENCE`, `NO_INTRON_CONTROLS` or `LOW_INTRON_SUPPORT` before genotype comparisons. The calls table prefixes these result codes with `FOUR_FIELD_`. An additional `FOUR_FIELD_CONDITIONAL` highlights a fourth-field result when the original coding fit carried `AMBIGUOUS_TYPE`. Check the coding alternatives before using the longer name.
 
 ### metrics.json
 
 | Key | Meaning |
 |---|---|
 | `sample`, `genes`, `version` | Sample label, requested gene list and Evapipe version. |
+| `coding_pair_tests` | Candidate combination counts by gene when coding signatures were available. |
 | `fields` | Requested maximum resolution, 3 or 4. |
 | `four_field` | In four-field mode, per-locus `results`, intron-check `fallback` reasons and `maximum_reported_fields` observed anywhere in the sample. |
 | `signal_exons.<gene>`, `intron_fragments.<gene>`, `covered_intron_markers.<gene>`, `indexed_intron_markers.<gene>` | Assigned exon labels and the intron control counts defined in the marker table, where available. |
@@ -247,7 +251,7 @@ The intron check can also return `NO_GENOMIC_REFERENCE`, `NO_INTRON_CONTROLS` or
 
 ### Reading allele support
 
-The columns `unique_reads_1` and `unique_reads_2` follow the original coding allele order. A paired-end fragment counts once, even when both mates support it. For a standard pair the fragment needs at least two matching markers, at least one distinguishing marker in jointly typed sequence, no diagnostic marker for the opposite allele, and a stronger match than any competing called locus or decoy. The `UNIQUE` evidence row records these counts. The `FINAL` comparison and `minor_fraction` permit a majority of conflicting markers, so they can differ. Single-exon fitting counts fragments compatible with only one of the two selected exon haplotypes. Empty fields indicate no measurable two-allele contrast, including single-type calls. A measured zero is reported as 0.
+The columns `unique_reads_1` and `unique_reads_2` follow the original coding allele order. A paired-end fragment counts once, even when both mates support it. For a standard pair the fragment needs at least two matching markers, at least one distinguishing marker in jointly typed sequence, no diagnostic marker for the opposite allele, and a stronger match than any competing called locus or decoy. The `UNIQUE` evidence row records these counts. The `FINAL` comparison and `minor_fraction` permit a majority of conflicting markers, so they can differ. Empty fields indicate no measurable two-allele contrast, including single-type calls. A measured zero is reported as 0.
 
 These are relative to the reported pair. They do not measure uniqueness across the entire reference database, deduplicate PCR products or resolve all subtypes. Check the corresponding candidate comparisons in the evidence table when evaluating a specific substitution.
 
@@ -257,8 +261,8 @@ These are relative to the reported pair. They do not measure uniqueness across t
 2. **Candidate fitting.** The fitter normalizes support across covered blocks to limit the impact of uneven amplification. Non-overlapping polymorphic windows co-observed on a fragment contribute phase evidence. The native scorer fits allele pairs using linear marker support and a second fit with square-root weighting to surface lower-abundance candidates. Both fits maximize a symmetric score over unordered pairs of distinct observable profiles, including pairing a profile with itself. For equal markers the contribution is 5 times their shared vote. Different typed markers contribute 4.35 times the sum of their votes. When one is unknown, only the observed vote contributes, scaled by 4.96 or 4.35 in the sensitive fit. The sum of the two log-transformed reference record counts supplies a prior. The search skips a profile only if its upper bound cannot win, allowing the best partner to vary independently at every site and using the maximum partner prior. The optimum applies to this marker score. The fragment confirmation stage uses a limited neighborhood.
 3. **Competitive fragment confirmation.** Candidate comparisons use sequence covered by both reference alleles. When testing a replacement against a fixed partner, shared flanking markers establish fragment origin independently of the tested variant. Other called HLA alleles and decoys supply competing flank evidence with the candidate-difference markers masked. The discriminating markers then supply a single vote per eligible fragment. The fitter challenges recurrent nearby subtypes and rare nearby subtypes with strongly enriched alternate markers even when the two initial fits agree. It also tests recurrent local substitutions across first-field boundaries and revisits candidates that lost their markers during locus assignment. When both members change to new alleles, the fitter rechecks the four original and proposed combinations. Each change must pass with its proposed partner. Among pairs meeting the support gate it prefers more confirmed changes and then the larger minimum evidence margin. A replacement needs at least five votes, a twofold advantage, and a lower 95% Wilson bound above one half. If the local variant is observed and its fragments tie with the fixed partner or a competing locus, the call can carry `UNPHASED_LOCAL_VARIANT`. The tied alleles are retained in `alternatives_1` or `alternatives_2`. Evapipe retains the original representative when all differentiating windows favor it by the same decision rule and a single window accounts for at least 8% of the tied fragments. Otherwise it orders unresolved candidates by reference record count, reference coverage, then allele name. This ordering does not establish phase. PCR duplicates can still contribute separate fragments.
 4. **Genomic phasing.** For a comparison at any panel locus with only tied coding fragments, the supplementary index can identify the chromosome of origin using genomic sequence carried by the same pair. The scanner samples canonical 25-mers by sequence hash, excludes the primary index words and keeps each flank once per fragment. An anchor must occur in both candidate groups and be absent from the fixed partner and other indexed genes. Only coding differences vote for an allele. The evidence table labels this second count with `GENOMIC/` and the partner name, or `GENOMIC/.` for a single reported type. It reuses the original fragments, so the two counts must be read separately. `GENOMIC_PHASE_SUPPORT` indicates a decisive genomic comparison. Other variants can still remain ambiguous.
-5. **Candidate completion.** A new second allele from the sensitive fit needs at least five distinguishable fragments and an 8% share. Accessory DRB3, DRB4 and DRB5 share up to two reported allele slots, including two alleles at one locus. Comparable strong support at all three can flag an unresolved mixture. When pooled DRB assignment points to exactly one exon and boundaries are validated, a specialized search tests combinations of markers on each fragment against DRB exon profiles. It uses fragments compatible with one locus after competing loci are considered. A pair must add at least five explained fragments and meet an 8% threshold for both exclusive support and gain over the best single. At least 80% of assignable fragments and at least five must be explained, including after accessory copy selection. The flag `SINGLE_EXON_MARKER_COMBINATION` describes the evidence used. Homology, filtering or the assay design can all affect which exons contribute.
-6. **Final review across loci.** All candidate updates enter one sample background. Standard pairs compete against the other final calls and decoys. The fitter withdraws a minor allele below five supporting fragments or 3% of pair support and repeats competition until stable. Single-exon candidates retain their exon compatibility evidence. Across the panel a separate check asks whether one final profile explains the complete set of observed coding markers on a fragment. A standard match needs two or more markers and must beat every other locus and decoy in the background. Weak combinations are flagged. The fitter computes exclusive support against the final background and annotates unexpected DRB1 linkage without removing a call for linkage alone.
+5. **Candidate completion.** A new second allele from the sensitive fit needs at least five distinguishable fragments and an 8% share. Accessory DRB3, DRB4 and DRB5 share up to two reported allele slots, including two alleles at one locus. Comparable strong support at all three can flag an unresolved mixture. For ambiguous coding groups or disagreement between fits, the fitter reopens up to eight distinct profiles per slot with the same typed span as the current allele. Both slots can change. The native fragment scorer evaluates complete signatures against competing loci and decoys. A new pair must improve explained fragments and reduce discordant fragments by at least five each. A new two-type combination needs at least five exclusive fragments per member and an 8% minor share. Each change must also win an anchored comparison against the original allele with the proposed partner.
+6. **Final review across loci.** All candidate updates enter one sample background. Standard pairs compete against the other final calls and decoys. The fitter withdraws a minor allele below five supporting fragments or 3% of pair support and repeats competition until stable. Across the panel a separate check asks whether one final profile explains the complete set of observed coding markers on a fragment. A standard match needs two or more markers and must beat every other locus and decoy in the background. Weak combinations are flagged. The fitter computes exclusive support against the final background and annotates unexpected DRB1 linkage without removing a call for linkage alone.
 7. **Resolution.** Both modes use the same reviewed coding calls. Only `--fields 4` invokes the genomic subtype model described above. After genomic splitting, Evapipe rechecks DRB linkage and flags excess accessory types without dropping them.
 
 The method targets reference-based coding-region typing for amplicon data. Novel alleles, four-field noncoding differences, and copy-number changes require independent validation. Example results and evaluation details are available in [BENCHMARK.md](BENCHMARK.md).
