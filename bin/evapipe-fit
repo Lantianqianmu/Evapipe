@@ -357,7 +357,7 @@ def run(index, files, out, sample, genes):
         )
         from combination_fit import rerank
         rerank(index, panel, results, primary, sensitive, refinements, ambiguities,
-               files, out, metrics)
+               files, out, metrics, phase)
 
     for g in results:
         w, rows = panel[g]

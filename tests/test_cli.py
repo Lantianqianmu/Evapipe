@@ -51,7 +51,7 @@ class CommandLineTest(unittest.TestCase):
     def test_version_flags(self):
         help_text = subprocess.check_output([ROOT / "evapipe", "-h"], text=True)
         self.assertIn("-v, --version", help_text)
-        for flag, output in [("-v", "0.9.0"), ("--version", "evapipe 0.9.0")]:
+        for flag, output in [("-v", "0.10.0"), ("--version", "evapipe 0.10.0")]:
             self.assertEqual(
                 subprocess.check_output([ROOT / "evapipe", flag], text=True).strip(),
                 output,
@@ -167,7 +167,7 @@ class CommandLineTest(unittest.TestCase):
                     ),
                     80,
                 )
-            self.assertEqual(json.loads((dest / "metrics.json").read_text())["version"], "0.9.0")
+            self.assertEqual(json.loads((dest / "metrics.json").read_text())["version"], "0.10.0")
             self.assertEqual(json.loads((dest / "metrics.json").read_text())["imgt_version"], "3.70.0")
             (dest / "unrelated.txt").write_text("keep")
             cmd("genotype", "--fq", r1, r2, "-g", "A", "-i", idx, "-o", dest, "-s", "S")

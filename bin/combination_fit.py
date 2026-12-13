@@ -3,9 +3,10 @@
 from itertools import product
 
 from fragment_fit import FragmentComparisons, convincing, distance
+from phase_graph import components, phase_cost
 
 
-def alternatives(model, pair, groups, candidates):
+def alternatives(model, pair, groups, candidates, blocks=()):
     """Keep both copies variable, but do not compare unequal reference spans."""
     choices = []
     for seed, group in zip(pair, groups):
@@ -18,14 +19,19 @@ def alternatives(model, pair, groups, candidates):
             if all(bool(x) == bool(y) for x, y in zip(row, ref)):
                 unique.setdefault(row, n)
         # Limit the local search, independent of reference multiplicity.
-        choices.append(sorted(unique.values(), key=lambda n: (distance(ref, model.rows[n]), n))[:8])
+        def priority(n):
+            row = model.rows[n]
+            return n != seed, phase_cost(row, blocks), distance(ref, row), n
+        choices.append(sorted(unique.values(), key=priority)[:8])
     return list(dict.fromkeys(p for p in product(*choices) if len(set(p)) == len(p)))
 
 
-def rerank(index, panel, results, primary, sensitive, updates, ambiguities, files, out, metrics):
+def rerank(index, panel, results, primary, sensitive, updates, ambiguities, files, out, metrics, phase=None):
     background = [a for pair, _, _ in updates.values() for a in pair]
     model = FragmentComparisons(index, panel, background)
     plans = {}
+    graph = {}
+    metrics["coding_phase"] = {}
     for g, (pair, _, flags) in updates.items():
         if not pair or "evaluate" not in results[g]:
             continue
@@ -36,7 +42,12 @@ def rerank(index, panel, results, primary, sensitive, updates, ambiguities, file
         candidates = list(dict.fromkeys(primary[g] + sensitive[g]["double"]))
         if all(len(gr) == 1 for gr in groups) and set(candidates) == set(pair):
             continue
-        options = alternatives(model, pair, groups, candidates)
+        links = {sites: {(ab >> 32, ab & 0xffffffff): n for ab, n in obs.items()}
+                 for sites, obs in (phase or {}).get(g, {}).items()}
+        blocks, conflicts = components(links)
+        graph[g] = blocks
+        metrics["coding_phase"][g] = {"blocks": len(blocks), "conflicts": conflicts}
+        options = alternatives(model, pair, groups, candidates, blocks)
         if len(options) < 2:
             continue
         plans[g] = options
@@ -55,13 +66,16 @@ def rerank(index, panel, results, primary, sensitive, updates, ambiguities, file
     with (out / "fragment_evidence.tsv").open("a") as f:
         for g, options in plans.items():
             ranked = []
+            initial_cost = sum(phase_cost(model.rows[n], graph[g]) for n in options[0])
             for p in options:
                 a, b = p[0], p[1] if len(p) == 2 else ""
                 x, y, shared, conflict = votes[a, b, None]
                 print(g, a, b, "COMBINATION", x, y, shared + conflict, sep="\t", file=f)
                 if p != options[0] and b and min(x, y) < max(5, 0.08 * (x + y)):
                     continue
-                ranked.append((x + y + shared, conflict, p))
+                cost = sum(phase_cost(model.rows[n], graph[g]) for n in p)
+                if cost <= initial_cost:
+                    ranked.append((x + y + shared, conflict, p))
             explained, conflict, best = max(ranked, key=lambda t: (t[0], -t[1]))
             # Require the same pair to improve explanation AND reduce conflicts.
             if explained - ranked[0][0] < 5 or ranked[0][1] - conflict < 5:

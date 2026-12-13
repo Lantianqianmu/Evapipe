@@ -14,8 +14,7 @@ from pathlib import Path
 from evapipe_reference import records
 from fragment_fit import convincing
 from final_review import annotate_genomic_linkage
-
-RC = str.maketrans("ACGT", "TGCA")
+from phase_graph import components, genomic_exclusions
 
 
 def parent(name):
@@ -74,14 +73,21 @@ def substitutions(sequences, groups, width=1):
         yield {flank[:side] + base + flank[side:]: mask for base, mask in states.items()}, diagnostic
 
 
+def window_offsets(length):
+    """Centered then left/right shifted probes, retaining six bases on both sides."""
+    if length < 81:
+        return [length // 2]
+    center = length // 2
+    return [center, 17, length - 18, 6, length - 7]
+
+
 def screen(models, tmp, scanner):
-    """Extend reciprocal seeds symmetrically and screen both strands at every locus."""
-    sites, probes, anchors = {}, {}, {}
+    """Select the shortest unique extended context when 81 bases are ambiguous."""
     raw = tmp / "raw.tsv"
+    probes, sites, anchors = {}, [], {}
     with raw.open("w") as dst:
         for gidx, (gene, (_, groups, seqs)) in enumerate(models.items()):
-            contrasts = list(itertools.chain(substitutions(seqs, groups),
-                                             substitutions(seqs, groups, 5)))
+            contrasts = [site for width in (1, 5) for site in substitutions(seqs, groups, width)]
             if not any(diag for _, diag in contrasts):
                 continue
             seeds = Counter(w for states, _ in contrasts for w in states)
@@ -92,61 +98,57 @@ def screen(models, tmp, scanner):
                 for i in range(len(seq)-24):
                     w = seq[i:i+25]
                     if w in seeds:
-                        contexts[w].add(seq[max(0,i-56):i].rjust(56, "N") +
-                                        seq[i:i+81].ljust(81, "N"))
+                        center = i+12
+                        contexts[w].add(seq[max(0,center-142):center].rjust(142, "N") +
+                                        seq[center:center+143].ljust(143, "N"))
                     elif w[0] == "A" and not set(w) - set("ACGT"):
                         sample.add(w)
                 common = sample if common is None else common & sample
             for states, diag in contrasts:
                 if any(seeds[w] > 1 for w in states):
                     continue
-                sid = len(sites)
                 choices = []
                 known = sum(states.values())
-                for length, offset in ((81,28), (81,5), (81,51), (51,13), (25,0)):
-                    windows = [{s[56-offset:56-offset+length] for s in contexts[w]}
-                               for w in states]
-                    if any(not words or any(set(w)-set("ACGT") for w in words)
-                           for words in windows):
-                        continue
-                    ids = []
-                    for mask, words in zip(states.values(), windows):
-                        i = len(probes) + 1
-                        probes[i] = (gene, mask, known, diag, sid, length, gidx)
-                        ids.append(i)
-                        for word in sorted(words):
-                            print(word, i, gidx, file=dst)
-                    choices.append(ids)
-                sites[sid] = choices
-            anchors[gidx] = (gene, common)
+                for length in (25, 51, 81, 101, 121, 149):
+                    for left in window_offsets(length):
+                        start = 142-left
+                        windows = [{s[start:start+length] for s in contexts[w]} for w in states]
+                        if any(set(word)-set("ACGT") for words in windows for word in words):
+                            continue
+                        ids = []
+                        for mask, words in zip(states.values(), windows):
+                            i = len(probes) + 1
+                            probes[i] = (gene, mask, known, diag, len(sites), length, gidx)
+                            ids.append(i)
+                            for word in sorted(words):
+                                print(word, i, gidx, file=dst)
+                        choices.append(ids)
+                sites.append(choices)
+            anchors[gidx] = common
         limit = len(probes)
-        raw_anchors = {}
-        for gidx, (gene, words) in anchors.items():
+        i = limit
+        for gidx, words in anchors.items():
             for w in sorted(words):
-                i = limit + len(raw_anchors) + 1
-                raw_anchors[i] = gene, gidx
+                i += 1
                 print(w, i, gidx, file=dst)
     if not probes:
         return {}, 0
     checked = tmp / "screened.tsv"
     subprocess.run([scanner, "genomic-screen", raw, tmp/"genomes.fa", checked], check=True)
     masks = list(map(int, checked.read_text().splitlines()))
-    keep = {}
-    need_anchor = set()
-    for options in sites.values():
-        lengths = set()
+    keep, need_anchor = {}, set()
+    for options in sites:
         for ids in options:
             length = probes[ids[0]][5]
-            if length in lengths:
-                continue
             shared = any(masks[i].bit_count() != 1 for i in ids)
             if shared and length != 25:
                 continue
-            lengths.add(length)
             for i in ids:
                 keep[i] = (*probes[i], shared)
                 if shared:
                     need_anchor.add(probes[i][6])
+            if length >= 81:
+                break
     with raw.open() as src, (tmp/"probes.tsv").open("w") as dst:
         for line in src:
             w, i, gidx = line.split()
@@ -156,7 +158,7 @@ def screen(models, tmp, scanner):
     return keep, limit
 
 
-def fragment_classes(probes, limit, args, tmp, scanner, evidence=None):
+def fragment_classes(probes, limit, args, tmp, scanner, evidence=None, links=None):
     """Select one window length per site and count each fragment once for phasing."""
     def scan(i):
         result = tmp / f"{i}.contrast"
@@ -168,41 +170,54 @@ def fragment_classes(probes, limit, args, tmp, scanner, evidence=None):
     if not any(p[3] for p in probes.values()):
         return classes
     signatures = Counter()
-    depth = Counter()
+    depth, votes = Counter(), Counter()
     with ThreadPoolExecutor(min(args.threads, len(args.fq1))) as pool:
         for path in pool.map(scan, range(len(args.fq1))):
             with path.open() as src:
                 for line in src:
                     n, *hits = map(int, line.split())
-                    signatures[tuple(hits)] += n
+                    # Count only anchored and unambiguous observations in
+                    # both the local allele fraction and the fragment score.
+                    obs = {}
+                    for i in hits:
+                        if i > limit:
+                            break
+                        p = probes[i]
+                        if p[-1] and limit + 1 + p[6] not in hits:
+                            continue
+                        site = p[4:6]
+                        obs[site] = i if site not in obs else None
+                    signatures[tuple(i for i in obs.values() if i)] += n
     for hits, n in signatures.items():
         for i in hits:
-            if i <= limit:
-                depth[probes[i][4:6]] += n
+            depth[probes[i][4:6]] += n
+            votes[i] += n
     lengths = {}
     for (sid, length), n in depth.items():
         # Prefer long locus-specific context once enough fragments span it.
         rank = (n >= 10, length if n >= 10 else n, length)
         lengths[sid] = max(lengths.get(sid, ()), rank)
     selected = {i: p for i, p in probes.items() if lengths.get(p[4], (0,))[-1] == p[5]}
-    votes = Counter()
+    # Limit graph construction to sites with at least two appreciable states.
+    potential = Counter(p[4] for i, p in selected.items()
+                        if not p[-1] and votes[i] >= max(5, .08 * depth[p[4:6]]))
+    # Do not reward a second haplotype merely for absorbing rare errors.
+    # Only mask a state when its reciprocal has strong local support.
+    noise = {i for i, p in selected.items()
+             if depth[p[4:6]] >= 100 and votes[i] < .02 * depth[p[4:6]]}
     for hits, n in signatures.items():
-        obs = {}
+        by_gene, phased = {}, defaultdict(list)
         for i in hits:
-            if i not in selected:
+            if i not in selected or i in noise:
                 continue
-            gene, mask, known, diag, sid, length, gidx, shared = selected[i]
-            if shared and limit + 1 + gidx not in hits:
-                continue
-            obs[sid] = i if sid not in obs else None
-        by_gene = {}
-        for i in obs.values():
-            if i is None:
-                continue
-            votes[i] += n
-            gene, mask, known, diag = selected[i][:4]
+            gene, mask, known, diag, sid = selected[i][:5]
+            if links is not None and potential[sid] > 1:
+                phased[gene].append((sid, mask))
             yes, no, informative = by_gene.get(gene, (-1, 0, False))
             by_gene[gene] = yes & mask, no | (known ^ mask), informative or diag
+        for gene, markers in phased.items():
+            for (a, x), (b, y) in itertools.combinations(markers, 2):
+                links[gene][a, b][x, y] += n
         for gene, (yes, no, informative) in by_gene.items():
             if informative and yes:
                 classes[gene][yes, no] += n
@@ -250,7 +265,7 @@ def dosage(names, sites):
     return forbidden, informative
 
 
-def infer(names, groups, classes, forbidden=None):
+def infer(names, groups, classes, forbidden=None, phase=None, audit=None):
     """Score the union of supported signatures for each unordered genotype."""
     # Rows missing a flank can neither support nor contradict that observation.
     yes, no = [], []
@@ -271,22 +286,31 @@ def infer(names, groups, classes, forbidden=None):
         combos = itertools.product(*slots)
     else:
         combos = itertools.combinations_with_replacement(slots[0], 2)
+    initial = (-1, ())
     for i, j in combos:
-        if forbidden and forbidden[i] & (1 << j):
-            continue
         support = yes[i] | yes[j]
         if len(groups) == 1 and i != j:
             x, y = weight(yes[i] & no[j]), weight(yes[j] & no[i])
             if min(x, y) < max(5, 0.08 * (x + y)):
                 continue
         pair = (i,) if i == j else (i, j)
-        pairs.append((weight(support), pair, support, no[i] & no[j]))
-    # A candidate must defeat every alternative leading to a different call.
+        score = weight(support)
+        if score > initial[0] or (score == initial[0] and len(pair) < len(initial[1])):
+            initial = score, pair
+        if forbidden and forbidden[i] & (1 << j):
+            continue
+        if phase and phase[i] & (1 << j):
+            continue
+        pairs.append((score, pair, support, no[i] & no[j]))
+    # Reconsider all admissible pairs, including those outside the raw
+    # leader's support neighbourhood, before eliminating alternatives.
     # Partial records stay in contention when no opposing sequence is known.
     if not pairs:
         return [], 0, 0, 0, ""
     best = max(pairs, key=lambda p: (p[0], -len(p[1])))
     _, winner, hits, conflicts = best
+    if audit is not None:
+        audit["reselected"] = int(initial[1] != winner)
     retained = []
     for _, pair, other_hits, other_conflicts in pairs:
         gain = weight(hits & other_conflicts)
@@ -352,12 +376,13 @@ def refine_four(source, stage, tmp, args, scanner, metrics):
             models[row["gene"]] = (names, groups, seqs)
     probes, limit = screen(models, tmp, scanner)
     evidence = defaultdict(list)
-    classes = fragment_classes(probes, limit, args, tmp, scanner, evidence)
+    links = defaultdict(lambda: defaultdict(Counter))
+    classes = fragment_classes(probes, limit, args, tmp, scanner, evidence, links)
     status_by_gene = {}
     with (stage / "four_field.tsv").open("w") as audit:
         print("gene", "coding_allele_1", "coding_allele_2", "genomic_records",
               "tested_pairs", "retained_pairs", "informative_fragments",
-              "best_explained", "result", "retained_alleles", "intron_fragments", "covered_intron_markers", "indexed_intron_markers", "dosage_sites", "long_sites", sep="\t", file=audit)
+              "best_explained", "result", "retained_alleles", "intron_fragments", "covered_intron_markers", "indexed_intron_markers", "dosage_sites", "long_sites", "extended_sites", "phase_blocks", "phase_conflicts", "candidate_pairs", "reselected", sep="\t", file=audit)
         for row in rows:
             gene = row["gene"]
             a, b = row["allele_1"], row["allele_2"]
@@ -367,15 +392,21 @@ def refine_four(source, stage, tmp, args, scanner, metrics):
             n = sum(len(references[x]) for x in (a, b) if x)
             observed = sum(classes[gene].values())
             tested = retained = explained = informative = 0
+            blocks, conflicts = components(links[gene])
+            audit_info = {}
+            candidate_pairs = 0
             survivors = ""
             flag = blocked[gene] or "NO_CONTRAST"
             if gene in models:
                 names, groups, _ = models[gene]
                 flag = "NO_COVERAGE"
+                candidate_pairs = (groups[0].bit_count() * groups[1].bit_count()
+                                   if len(groups) == 2 else n * (n+1) // 2)
                 if observed:
                     forbidden, informative = dosage(names, evidence[gene])
+                    phase = genomic_exclusions(blocks, len(names))
                     decision, retained, tested, explained, survivors = infer(
-                        names, groups, classes[gene], forbidden)
+                        names, groups, classes[gene], forbidden, phase, audit_info)
                     flag = "UNRESOLVED" if tested else "DOSAGE_CONFLICT"
                     if any(n.count(":") == 3 for n in decision):
                         row["allele_1"] = decision[0]
@@ -393,6 +424,8 @@ def refine_four(source, stage, tmp, args, scanner, metrics):
                   *(metrics.get(k + "." + gene, 0) for k in
                     ("intron_fragments", "covered_intron_markers", "indexed_intron_markers")),
                   informative, sum(length > 25 for _, length, _ in evidence[gene]),
+                  sum(length > 81 for _, length, _ in evidence[gene]), len(blocks), conflicts,
+                  candidate_pairs, audit_info.get("reselected", ""),
                   sep="\t", file=audit)
     with (stage / "marker_evidence.tsv").open() as src:
         annotate_genomic_linkage(rows, csv.DictReader(src, delimiter="\t"))
