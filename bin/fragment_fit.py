@@ -1,5 +1,6 @@
 """Competitive, fragment-level comparisons of typed differences in candidate pairs."""
 
+from four_field import convincing
 import json
 import subprocess
 from pathlib import Path
@@ -15,14 +16,13 @@ def vocabulary(row, windows, words, word_ids):
         if marker:
             word = words[marker]
             vocab.add(word_ids[word])
-            # Canonical 25-mers have no strand. Require exact agreement of the
-            # 18 shared bases before using the six intervening 25-mer starts.
-            if prev and prev[0] == (pos[0], pos[1] - 7):
+            # The last window can be closer than the regular seven-base step.
+            if prev and prev[0][0] == pos[0] and 1 < (step := pos[1] - prev[0][1]) <= 7:
                 for left in prev[1]:
                     for right in (word, word.translate(_RC)[::-1]):
-                        if left[7:] == right[:-7]:
-                            joined = left + right[-7:]
-                            for i in range(1, 7):
+                        if left[step:] == right[:-step]:
+                            joined = left + right[-step:]
+                            for i in range(1, step):
                                 k = joined[i : i + 25]
                                 index = word_ids.get(min(k, k.translate(_RC)[::-1]))
                                 if index is not None:
@@ -55,6 +55,7 @@ class FragmentComparisons:
             for name, row in rows:
                 if name not in self.rows or row.count(0) < self.rows[name].count(0):
                     self.rows[name] = row
+        self.missing = {name: row.count(0) for name, row in self.rows.items()}
         self.vocabs = {}
         self.bg = list(dict.fromkeys(background))
         self.tests = {}
@@ -158,10 +159,10 @@ def unique_support(index, panel, final, files, out):
 
 
 def genomic_votes(model, evidence, files, out):
-    """Phase tied coding substitutions using independent genomic sequence."""
+    """Use independent shared genomic flanks when coding anchors are inconclusive."""
     tied = [
         key for key, (x, y, unassigned) in evidence.items()
-        if key[2] and not x and not y and unassigned >= 5
+        if key[2] and unassigned >= 5 and not convincing(max(x, y), min(x, y))
     ]
     if not tied or not (model.index / "genomic.tsv").is_file():
         return {}
@@ -204,51 +205,35 @@ def distance(a, b):
     return sum(x != y for x, y in common) / max(1, len(common)) if common else 1.0
 
 
-def neighbours(seed, rows, counts, catalog, challenge=False):
+def neighbours(seed, rows, counts, challenge=False, partner=None):
     """Shortlist local substitutions with observed alternate markers."""
     parent = rows[seed]
     family = seed.split(":")[0] + ":"
-    choices = []
-    supported = []
-    rescue = []
+    choices, rescue, shared = [], [], []
+    other = rows.get(partner)
     locus = seed.split("*")[0] + "*"
     for name, row in rows.items():
         if name == seed or not name.startswith(locus if challenge else family):
             continue
-        diffs = [
-            (i, x, y) for i, (x, y) in enumerate(zip(parent, row)) if x and y and x != y
-        ]
-        if not diffs or diffs[-1][0] - diffs[0][0] > 5:
+        diffs = [(i, x, y) for i, (x, y) in enumerate(zip(parent, row)) if x and y and x != y]
+        if not diffs:
             continue
-        recurrence = catalog.get(name, 0)
-        missing = row.count(0)
-        if max(counts[y] for _, _, y in diffs) < 2 or not name.startswith(family):
-            # The first pass can assign all diagnostic fragments to another
-            # locus. Compare recurrent near matches on the original signatures,
-            # including local differences that cross a first-field boundary.
-            if challenge and recurrence >= 2 and missing <= parent.count(0):
-                rescue.append((-recurrence, missing, name))
+        # A shared marker can be abundant solely because of the other copy.
+        # Reopen alternatives explaining observed sequence missing from both
+        # chromosomes, including longer tracts hidden by a partial reference.
+        if (other and all(other[i] == x for i, x, y in diffs)
+                and all(counts[y] >= 5 for i, x, y in diffs)):
+            shared.append((-min(counts[y] for i, x, y in diffs), row.count(0), name))
             continue
-        if not challenge or recurrence >= 2:
-            choices.append((-recurrence, missing, name))
-        if challenge and recurrence < 2:
-            # A rare allele may be absent from both initial fits. Admit
-            # strongly enriched alternatives independently of catalog size.
-            left = sum(counts[x] for _, x, _ in diffs)
-            right = sum(counts[y] for _, _, y in diffs)
-            if max(counts[y] for _, _, y in diffs) >= 5 and right >= 2 * max(1, left):
-                supported.append((-(right + 1) / (left + right + 2), missing, name))
-    shortlist = sorted(choices)[:12] + sorted(supported)[:4] + sorted(rescue)[:6]
-    return [candidate[-1] for candidate in shortlist]
-
-
-def convincing(agree, disagree):
-    # Require the lower 95% Wilson bound to exceed an even split.
-    return (
-        agree >= 5
-        and agree >= 2 * disagree
-        and (agree - disagree) ** 2 > 3.8416 * (agree + disagree)
-    )
+        if diffs[-1][0] - diffs[0][0] > 5:
+            continue
+        left = max(counts[x] for _, x, _ in diffs)
+        right = max(counts[y] for _, _, y in diffs)
+        if right >= 2:
+            choices.append((-right / (left + right), -right, row.count(0), name))
+        elif challenge and row.count(0) <= parent.count(0):
+            rescue.append((left, len(diffs), name))
+    return [v[-1] for v in sorted(shared)[:16] + sorted(choices)[:16] + sorted(rescue)[:6]]
 
 
 def reconcile_pairs(model, original, result, files, out):
@@ -278,7 +263,7 @@ def reconcile_pairs(model, original, result, files, out):
                       sep="\t", file=f)
     for g, (old, new) in plans.items():
         winner = old
-        best = (0, 0, ())
+        best = ()
         for a in (old[0], new[0]):
             for b in (old[1], new[1]):
                 x, y, _ = evidence.get((a, b, None), (0, 0, 0))
@@ -292,13 +277,14 @@ def reconcile_pairs(model, original, result, files, out):
                         continue
                     key = old[i], candidate, partner
                     left, right, _ = evidence.get(key, (0, 0, 0))
-                    if left == right == 0:
+                    if key in phased:
                         left, right, _ = phased.get(key, (0, 0, 0))
                     if not convincing(right, left):
                         break
                     margins.append((right - left) ** 2 / (right + left))
                 else:
-                    rank = (len(margins), min(margins, default=0), tuple(sorted((a, b))))
+                    rank = (len(margins), min(margins, default=0),
+                            -model.missing[a] - model.missing[b], tuple(sorted((a, b))))
                     if rank > best:
                         best, winner = rank, [a, b]
         if set(winner) != set(new):
@@ -307,10 +293,17 @@ def reconcile_pairs(model, original, result, files, out):
 
 
 def refine_calls(
-    index, panel, primary, sensitive, counts, catalog, files, out, metrics
+    index, panel, primary, sensitive, counts, files, out, metrics, combined=None, fits=None
 ):
     background = [n for pair in primary.values() for n in pair]
     model = FragmentComparisons(index, panel, background)
+    if combined:
+        # Count unavailable windows, not the number of records for a name.
+        model.missing.clear()
+        for _, rows in combined.values():
+            for name, row in rows:
+                n = row.count(0)
+                model.missing[name] = min(n, model.missing.get(name, n))
     plans = {}
     accessory = {"DRB3", "DRB4", "DRB5"}
     active = sum(bool(primary.get(g)) for g in accessory)
@@ -347,7 +340,7 @@ def refine_calls(
             # New minority haplotypes and competing subtypes can differ at a
             # single base. Challenge them on their common typed sequence.
             if new and (not old or (new != old and g in accessory)):
-                options.extend(neighbours(new, model.rows, counts, catalog))
+                options.extend(neighbours(new, model.rows, counts))
             options = list(
                 dict.fromkeys(n for n in options if n not in (seed, partner))
             )
@@ -380,7 +373,7 @@ def refine_calls(
                 x, y, _ = evidence.get((seed, alt, partner), (0, 0, 0))
                 if convincing(y, x):
                     advantage = (y - x) ** 2 / (x + y)
-                    if advantage > strongest:
+                    if advantage > strongest or (advantage == strongest and model.missing[alt] < model.missing[best]):
                         strongest, best = advantage, alt
             if not old and partner:
                 major, minor, _ = evidence.get((partner, best, None), (0, 0, 0))
@@ -389,12 +382,12 @@ def refine_calls(
             if best not in chosen:
                 chosen.append(best)
         result[g] = chosen, None, tags
-    result, ambiguities = challenge_nearby(model, result, counts, catalog, files, out)
+    result, ambiguities = challenge_nearby(model, result, counts, files, out, fits)
     reconcile_pairs(model, primary, result, files, out)
     return result, ambiguities
 
 
-def challenge_nearby(model, result, counts, catalog, files, out):
+def challenge_nearby(model, result, counts, files, out, fits=None):
     """Test neighbouring haplotypes even when both initial fits picked the same allele."""
     model.bg = [name for pair, _, _ in result.values() for name in pair]
     model.tests.clear()
@@ -403,10 +396,10 @@ def challenge_nearby(model, result, counts, catalog, files, out):
     for gene, (pair, _, _) in result.items():
         for i, seed in enumerate(pair):
             partner = pair[1 - i] if len(pair) == 2 else "."
-            # Reopen recurrent neighbours and marker-enriched rare alternatives.
+            # Challenge short local differences with fragment evidence.
             rivals = [
                 n
-                for n in neighbours(seed, model.rows, counts, catalog, challenge=True)
+                for n in neighbours(seed, model.rows, counts, challenge=True, partner=partner)
                 if n != partner
             ]
             if partner != "." and rivals:
@@ -429,7 +422,6 @@ def challenge_nearby(model, result, counts, catalog, files, out):
         pair, _, tags = result[g]
         substitutes = []
         unresolved = []
-        preserve_seed = False
         required_share = 0.03
         if partner != ".":
             major, original, _ = evidence.get((partner, seed, None), (0, 0, 0))
@@ -449,7 +441,13 @@ def challenge_nearby(model, result, counts, catalog, files, out):
                 if "GENOMIC_PHASE_SUPPORT" not in tags:
                     tags.append("GENOMIC_PHASE_SUPPORT")
             if convincing(y, x):
-                substitutes.append(((y - x) ** 2 / (x + y), catalog.get(name, 0), name))
+                # Equal local votes can hide a difference in another exon.
+                # Compare the entire pair before considering reference gaps.
+                evaluate = fits[g].get("evaluate") if fits else None
+                proposed = pair.copy()
+                proposed[i] = name
+                fit = evaluate(proposed, raw=True)[0] if evaluate else 0
+                substitutes.append(((y - x) ** 2 / (x + y), y, fit, -model.missing[name], name))
             elif x == y == 0 and tied >= 5 and name.split(":")[0] == seed.split(":")[0]:
                 # A lack of phase alone cannot promote a candidate with no
                 # supporting markers to a new displayed representative.
@@ -460,33 +458,18 @@ def challenge_nearby(model, result, counts, catalog, files, out):
                 ]
                 if not any(right >= 2 for _, right in windows):
                     continue
-                # Hard assignment can retain a substantial minority of the
-                # tied fragments. Do not demote a seed supported consistently
-                # across the variant just because a rival has more records.
-                # Use the strongest single window, never sum overlapping votes.
-                if max(left for left, _ in windows) >= 0.08 * tied and all(
-                    convincing(left, right) for left, right in windows
-                ):
-                    preserve_seed = True
                 unresolved.append(name)
         if substitutes:
-            winner = max(substitutes)[-1]
+            best = max(r[:-1] for r in substitutes)
+            winners = sorted(r[-1] for r in substitutes if r[:-1] == best)
+            winner = winners[0]
             if winner not in pair:
                 pair[i] = winner
+                if len(winners) > 1:
+                    ambiguities[g, winner] = winners
         elif unresolved:
-            # All diagnostic fragments tie with the other chromosome or a
-            # homologous locus. Keep the full local equivalence set. Catalog
-            # multiplicity only orders the displayed representatives.
-            group = sorted(
-                {seed, *unresolved},
-                key=lambda n: (-catalog.get(n, 0), model.rows[n].count(0), n),
-            )
-            if preserve_seed:
-                group.remove(seed)
-                group.insert(0, seed)
-            if group[0] not in pair or group[0] == seed:
-                pair[i] = group[0]
-                ambiguities[g, pair[i]] = group
-                if "UNPHASED_LOCAL_VARIANT" not in tags:
-                    tags.append("UNPHASED_LOCAL_VARIANT")
+            # No evidence for a replacement. Keep the original joint fit as a hypothesis.
+            ambiguities[g, seed] = [seed, *sorted(set(unresolved))]
+            if "UNPHASED_LOCAL_VARIANT" not in tags:
+                tags.append("UNPHASED_LOCAL_VARIANT")
     return result, ambiguities

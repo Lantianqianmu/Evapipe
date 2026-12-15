@@ -3,7 +3,7 @@
 
 import argparse
 import concurrent.futures
-import gzip
+import csv
 import json
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.10.0"
+VERSION = "1.0.0"
 BASE = Path(__file__).resolve().parent
 TOOLS = (
     BASE / "bin"
@@ -23,19 +23,21 @@ TOOLS = (
 sys.path.insert(0, str(TOOLS))
 from evapipe_output import directory_lock, publish
 from genomic_index import prepare
-from evapipe_reference import reference_release
 
 PANEL = "A B C DPA1 DPB1 DQA1 DQB1 DRB1 DRB3 DRB4 DRB5".split()
 
 
 def genotype(args, parser):
     start = time.monotonic()
+    if args.library == "cdna" and args.fields == 4:
+        print("evapipe: cDNA has no intron evidence. Reporting at most three fields.", file=sys.stderr)
+        args.fields = 3
     if args.fq:
-        if args.fq2 or len(args.fq) > 2:
-            parser.error(
-                "--fq accepts one R1 or one R1/R2 pair; use -1/-2 for multiple lanes"
-            )
-        args.fq1, args.fq2 = args.fq[:1], args.fq[1:]
+        if args.fq2:
+            parser.error("--fq is single-end only. Use -1 and -2 for paired reads")
+        args.fq1 = [args.fq]
+    elif not args.fq2:
+        parser.error("paired reads require both -1 and -2")
     if args.threads < 1:
         parser.error("threads must be positive")
     if args.fq2 and len(args.fq1) != len(args.fq2):
@@ -64,23 +66,20 @@ def genotype(args, parser):
         with directory_lock(args.index, shared=True):
             genotype_stage(args, parser, tmp, stage, sample, start)
 
-        (stage / "calls.tsv").rename(stage / "evapipe_calls.tsv")
         prefix = f"{sample}_" if args.sample is not None else ""
-        if prefix:
-            for path in list(stage.iterdir()):
-                path.rename(path.with_name(prefix + path.name))
-        stale = []
+        for path in list(stage.iterdir()):
+            path.rename(path.with_name(prefix + path.name))
+        stale = [prefix + name for name in ("alignments.tsv.gz", "marker_evidence.tsv",
+                                             "fragment_evidence.tsv", "four_field.tsv")]
         if args.calls_only:
-            stale.append(prefix + "alignments.tsv.gz")
-        if args.fields == 3:
-            stale.append(prefix + "four_field.tsv")
+            stale.append(prefix + "alignment.tsv")
         publish(stage, args.output_dir, fastqs, stale)
 
 
 def genotype_stage(args, parser, tmp, stage, sample, start):
     manifest = json.loads((args.index / "manifest.json").read_text())
-    if manifest.get("format") != 4:
-        parser.error("incompatible reference format")
+    if manifest.get("format") != 7:
+        parser.error("rebuild the 51-mer index with evapipe index")
     genes = [g.strip().upper().removeprefix("HLA-") for g in args.genes.split(",")]
     if (
         not genes
@@ -92,25 +91,24 @@ def genotype_stage(args, parser, tmp, stage, sample, start):
             + ",".join(manifest["genes"])
         )
     genomic = manifest.get("genomic") or {}
-    index, source, supplemental = prepare(args.index, genomic, tmp, TOOLS / "evapipe-kmers")
+    index = args.index
+    source = prepare(index, genomic) if args.fields == 4 else None
     mask = sum(1 << PANEL.index(g) for g in genes)
 
     def scan(i):
         cnt = tmp / f"{i}.counts"
-        aln = tmp / f"{i}.tsv.gz"
+        aln = tmp / f"{i}.tsv"
         subprocess.run(
             [
                 TOOLS / "evapipe-kmers",
-                "count",
-                index / "markers.tsv",
+                "type",
+                index / (args.library + ".tsv"),
+                index / (args.library + ".masks"),
                 args.fq1[i],
                 args.fq2[i] if args.fq2 else "-",
                 cnt,
                 aln if not args.calls_only else "-",
                 str(mask),
-                index / "phase.tsv",
-                *([index / "flanks.tsv"] if supplemental else []),
-                *([index / "introns.tsv"] if supplemental and args.fields == 4 else []),
             ],
             check=True,
         )
@@ -120,49 +118,58 @@ def genotype_stage(args, parser, tmp, stage, sample, start):
         min(args.threads, len(args.fq1))
     ) as pool:
         lanes = list(pool.map(scan, range(len(args.fq1))))
-    scanned = time.monotonic()
+    work = tmp / "fit"
+    work.mkdir()
     subprocess.run(
         [
             sys.executable,
             TOOLS / "evapipe-fit",
             index,
-            stage,
+            work,
             sample,
             ",".join(genes),
+            args.library,
+            str(args.frequencies or ""),
             *[p for p, _ in lanes],
         ],
         check=True,
     )
     if not args.calls_only:
-        target = stage / "alignments.tsv.gz"
+        target = stage / "alignment.tsv"
         if len(lanes) == 1:
             os.replace(lanes[0][1], target)
         else:
-            with gzip.open(target, "wb", compresslevel=1) as dest:
+            with target.open("wb") as dest:
                 for i, (_, f) in enumerate(lanes):
-                    with gzip.open(f, "rb") as src:
+                    with f.open("rb") as src:
                         if i:
                             next(src)
                         shutil.copyfileobj(src, dest)
-    metrics = stage / "metrics.json"
-    data = json.loads(metrics.read_text())
     if args.fields == 4:
         from four_field import refine_four
-        data["four_field"] = refine_four(source, stage, tmp, args, TOOLS / "evapipe-kmers", data)
-    data.update(
-        sample=sample,
-        version=VERSION,
-        fields=args.fields,
-        reference=manifest["inputs"],
-        genes=genes,
-        scan_seconds=round(scanned - start, 3),
-        total_seconds=round(time.monotonic() - start, 3),
-    )
-    provenance = reference_release(manifest["inputs"])
-    data.update(provenance)
-    if manifest.get("genomic"):
-        data["genomic"] = manifest["genomic"]
-    metrics.write_text(json.dumps(data, indent=2) + "\n")
+        data = json.loads((work / "metrics.json").read_text())
+        refine_four(source, work, tmp, args, TOOLS / "evapipe-kmers", data)
+    export_calls(work, stage)
+    metrics = dict(version=VERSION, imgt_version=manifest["imgt_version"],
+                   total_seconds=round(time.monotonic() - start, 3))
+    (stage / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+
+
+def export_calls(work, stage):
+    columns = "sample gene allele_1 allele_2 coding_allele_1 coding_allele_2 score unique_reads_1 unique_reads_2".split()
+    with (work / "calls.tsv").open() as src, (stage / "evapipe_calls.tsv").open("w") as dst:
+        writer = csv.DictWriter(dst, columns, delimiter="\t", lineterminator="\n",
+                                extrasaction="ignore")
+        writer.writeheader()
+        for row in csv.DictReader(src, delimiter="\t"):
+            for key in ("allele_1", "allele_2"):
+                row.setdefault("coding_" + key, row[key])
+            writer.writerow(row)
+            warnings = [v for v in row["status"].split(";") if v.startswith(
+                ("AMBIGUOUS_TYPE", "FREQUENCY_", "TIES_", "UNEXPECTED_", "EXPECTED_", "EXCESS_", "WEAK_", "FOUR_FIELD_"))]
+            if warnings:
+                print(f"evapipe: {row['gene']} {', '.join(warnings)}", file=sys.stderr)
+    (work / "alternative_calls.tsv").rename(stage / "alternative_calls.tsv")
 
 
 def main():
@@ -175,33 +182,26 @@ def main():
     ap.add_argument("-v", "--version", action=ShowVersion, nargs=0,
                     help="show version and exit")
     subs = ap.add_subparsers(required=True, dest="command")
-    idx = subs.add_parser("index", help="build a reusable IMGT nucleotide FASTA index")
-    idx.add_argument(
-        "fasta",
-        type=Path,
-        nargs="*",
-        help="allele FASTAs (.gz supported), or omit to download the latest release",
-    )
+    idx = subs.add_parser("index", help="build a coding and genomic IPD-IMGT/HLA index")
+    idx.add_argument("archive", type=Path, nargs="?", help="local hla_gen.fasta.zip")
     idx.add_argument("-o", "--output-dir", type=Path, required=True)
-    idx.add_argument(
-        "--decoy",
-        type=Path,
-        action="append",
-        default=[],
-        help="additional IMGT FASTA screened for shared markers",
-    )
-    idx.add_argument("--imgt-version", help="IPD-IMGT/HLA version for supplied FASTA")
-    idx.add_argument("--introns", type=Path, help="verified genomic intron intervals TSV")
-    idx.add_argument("--genomic", type=Path, help="matching genomic FASTA or hla_gen.fasta.zip for all-locus phasing")
+    idx.add_argument("--imgt-version", help="release to download (default: latest)")
     gt = subs.add_parser(
         "genotype", help="map fragments, score genotypes and write TSV output"
     )
+    mode = gt.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--gdna", dest="library", action="store_const", const="gdna",
+                      help="genomic DNA with introns")
+    mode.add_argument("--cdna", dest="library", action="store_const", const="cdna",
+                      help="spliced coding sequences, up to three fields")
+    gt.add_argument("--frequencies", type=Path, metavar="TSV",
+                    help="optional allele-frequency table for exact coding genotype ties")
     inputs = gt.add_mutually_exclusive_group(required=True)
     inputs.add_argument(
         "-1", "--fq1", nargs="+", type=Path, help="R1 FASTQ(s), one per lane"
     )
     inputs.add_argument(
-        "--fq", nargs="+", type=Path, help="one single-end file or a pair of mate files"
+        "--fq", type=Path, help="one single-end FASTQ"
     )
     gt.add_argument(
         "-2",
@@ -209,9 +209,9 @@ def main():
         nargs="+",
         type=Path,
         default=[],
-        help="matching R2 FASTQ(s); omit for single-end reads",
+        help="matching R2 FASTQs in R1 lane order",
     )
-    gt.add_argument("--fields", type=int, choices=(3, 4), default=3,
+    gt.add_argument("--fields", "--filed", type=int, choices=(3, 4), default=3,
                     help="maximum allele fields (default 3, 4 falls back without intron support)")
     gt.add_argument("-i", "--index", type=Path, required=True)
     gt.add_argument(
@@ -230,21 +230,11 @@ def main():
     )
     args = ap.parse_args()
     if args.command == "index":
-        cmd = [
-            sys.executable,
-            TOOLS / "evapipe-index",
-            *args.fasta,
-            "-o",
-            args.output_dir,
-        ]
-        if args.introns:
-            cmd.extend(["--introns", args.introns])
-        if args.genomic:
-            cmd.extend(["--genomic", args.genomic])
-        if args.imgt_version is not None:
+        cmd = [sys.executable, TOOLS / "evapipe-index", "-o", args.output_dir]
+        if args.archive:
+            cmd.extend(["--archive", args.archive])
+        if args.imgt_version:
             cmd.extend(["--imgt-version", args.imgt_version])
-        for decoy in args.decoy:
-            cmd.extend(["--decoy", decoy])
         subprocess.run(cmd, check=True)
     else:
         genotype(args, gt)

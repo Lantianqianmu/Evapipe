@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,11 +17,65 @@ struct Test {
   uint64_t left = 0, right = 0, tied = 0, partial = 0;
 };
 
+// Both the competition and the phase projection read the same compressed
+// signatures. Emit a word once per fragment, preserving linkage across mates.
+template<class Hit>
+uint64_t parse_signature(const string &line, Hit hit) {
+  const char *p = line.data() + 1, *end = line.data() + line.size();
+  while (p < end) {
+    unsigned id;
+    auto res = from_chars(p, end, id);
+    if (res.ec != errc{} || res.ptr == end) break;
+    hit(id);
+    p = res.ptr + 1;
+    if (*res.ptr == '\t') {
+      uint64_t n;
+      auto count = from_chars(p, end, n);
+      if (count.ec == errc{} && count.ptr == end) return n;
+      break;
+    }
+  }
+  throw runtime_error("invalid fragment signature");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc < 3)
       throw runtime_error("expected a model and fragment counts");
     ifstream spec(argv[1]);
+    // A projection retains physical linkage of the selected genomic words.
+    // Compress identical fragment signatures before handing them to Python.
+    string mode;
+    if (spec.peek() == 'P') {
+      spec >> mode;
+      vector<bool> keep;
+      unsigned id;
+      while (spec >> id) {
+        if (id >= keep.size()) keep.resize(id + 1);
+        keep[id] = true;
+      }
+      map<vector<unsigned>, uint64_t> groups;
+      string line;
+      vector<unsigned> ids;
+      for (int i = 2; i < argc; ++i) {
+        ifstream input(argv[i]);
+        while (getline(input, line)) {
+          if (line.empty() || line[0] != '%') continue;
+          ids.clear();
+          auto n = parse_signature(line, [&](unsigned k) {
+            if (k < keep.size() && keep[k]) ids.push_back(k);
+          });
+          if (!ids.empty()) groups[ids] += n;
+        }
+        if (!input.eof()) throw runtime_error("fragment read failed");
+      }
+      for (const auto &[signature, n] : groups) {
+        cout << n;
+        for (auto k : signature) cout << ' ' << k;
+        cout << '\n';
+      }
+      return 0;
+    }
     unsigned nb, nt;
     if (!(spec >> nb >> nt))
       throw runtime_error("invalid comparison header");
@@ -71,14 +126,8 @@ int main(int argc, char **argv) {
       while (getline(in, line)) {
         if (line.empty() || line[0] != '%')
           continue;
-        const char *p = line.data() + 1, *end = line.data() + line.size();
-        uint64_t n = 0;
         unsigned coding = 0;
-        while (p < end) {
-          unsigned id;
-          auto res = from_chars(p, end, id);
-          if (res.ec != errc{} || res.ptr == end)
-            throw runtime_error("invalid signature");
+        auto n = parse_signature(line, [&](unsigned id) {
           if (id <= max_coding) ++coding;
           if (id < features.size())
             for (auto j : features[id]) {
@@ -90,14 +139,7 @@ int main(int argc, char **argv) {
                 active.push_back((j - nb) / 3);
               }
             }
-          p = res.ptr + 1;
-          if (*res.ptr == '\t') {
-            auto count = from_chars(p, end, n);
-            if (count.ec != errc{} || count.ptr != end)
-              throw runtime_error("invalid multiplicity");
-            break;
-          }
-        }
+        });
         for (auto j : active) {
           auto &t = tests[j];
           unsigned i = nb + 3 * j;

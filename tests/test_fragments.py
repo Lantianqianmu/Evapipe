@@ -72,23 +72,23 @@ class FragmentCompetition(unittest.TestCase):
             counts = Counter({3: 5, 4: 50})
             data = d / "lane.counts"
 
-            def run(catalog):
+            def run():
                 m = FragmentComparisons(d, panel, [seed])
                 return challenge_nearby(
-                    m, {"A": ([seed], None, [])}, counts, catalog, [data], d
+                    m, {"A": ([seed], None, [])}, counts, [data], d
                 )
 
             data.write_text("%1,3\t1000\n%1,2,3\t5\n%1,2,4\t50\n")
-            calls, ambiguity = run({seed: 10, alt: 1})
+            calls, ambiguity = run()
             self.assertEqual(calls["A"][0], [alt])
             self.assertFalse(ambiguity)
             data.write_text("%1,3\t1000\n%1,4\t50\n")
-            calls, ambiguity = run({seed: 2, alt: 10})
-            self.assertEqual(calls["A"][0], [alt])
+            calls, ambiguity = run()
+            self.assertEqual(calls["A"][0], [seed])
             self.assertIn("UNPHASED_LOCAL_VARIANT", calls["A"][2])
-            self.assertEqual(ambiguity["A", alt], [alt, seed])
+            self.assertEqual(ambiguity["A", seed], [seed, alt])
             counts.update({3: 350})
-            calls, ambiguity = run({seed: 2, alt: 10})
+            calls, ambiguity = run()
             self.assertEqual(calls["A"][0], [seed])
             self.assertEqual(ambiguity["A", seed], [seed, alt])
 
@@ -129,4 +129,4 @@ class FragmentCompetition(unittest.TestCase):
         from fragment_fit import neighbours
         a, b = "B*01:01", "B*02:01"
         rows = {a: (1, 2, 3), b: (1, 4, 3)}
-        self.assertIn(b, neighbours(a, rows, Counter({2: 20}), {b: 2}, challenge=True))
+        self.assertIn(b, neighbours(a, rows, Counter({2: 20}), challenge=True))

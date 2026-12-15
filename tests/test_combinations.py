@@ -2,6 +2,7 @@ import itertools
 import sys
 import tempfile
 import unittest
+from fixture_reference import reference
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,7 +58,6 @@ class Resolution(unittest.TestCase):
 
     def test_two_coding_groups_with_background_subtypes(self):
         import csv
-        import hashlib
         import random
         import subprocess
 
@@ -70,24 +70,20 @@ class Resolution(unittest.TestCase):
         cli = [sys.executable, ROOT/"evapipe"]
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            with (d/"nuc").open("w") as nf, (d/"gen").open("w") as gf:
-                for copy in range(2):
-                    coding = cds if not copy else cds[:100] + dna(65) + cds[165:]
-                    for subtype in range(2):
-                        label = f"A*0{copy+1}:01:01:0{subtype+1}"
-                        gap = list(intron)
-                        pos = 105 + copy*220
-                        if subtype:
-                            gap[pos] = next(c for c in "ACGT" if c != gap[pos])
-                        seq = coding[:250] + "".join(gap) + coding[250:]
-                        sequences[copy, subtype] = seq
-                        print(">"+label, coding, sep="\n", file=nf)
-                        print(">"+label, seq, sep="\n", file=gf)
-            digest = hashlib.sha256(sequences[0,0].encode()).hexdigest()
-            (d/"introns").write_text("allele\tsha256\tintrons_1based_inclusive\n"
-                                     f"A*01:01:01:01\t{digest}\t251-770\n")
-            subprocess.run([*cli, "index", d/"nuc", "--genomic", d/"gen",
-                            "--introns", d/"introns", "-o", d/"idx"], check=True)
+            records = []
+            for copy in range(2):
+                coding = cds if not copy else cds[:100] + dna(65) + cds[165:]
+                for subtype in range(2):
+                    label = f"A*0{copy+1}:01:01:0{subtype+1}"
+                    gap = list(intron)
+                    pos = 105 + copy*220
+                    if subtype:
+                        gap[pos] = next(c for c in "ACGT" if c != gap[pos])
+                    seq = coding[:250] + "".join(gap) + coding[250:]
+                    sequences[copy, subtype] = seq
+                    records.append((label, seq, (250, 770)))
+            archive = reference(d, records)
+            subprocess.run([*cli, "index", archive, "-o", d/"idx"], check=True)
             for case in range(4):
                 truth = [(case >> i) & 1 for i in range(2)]
                 with (d/"reads").open("w") as f:
@@ -96,7 +92,7 @@ class Resolution(unittest.TestCase):
                             s = sequences[copy, truth[copy] ^ (i % 200 == 0)]
                             off = rng.randrange(len(s)-150)
                             print(f"@{copy}_{i}", s[off:off+150], "+", "I"*150, sep="\n", file=f)
-                subprocess.run([*cli, "genotype", "--fq", d/"reads", "-i", d/"idx",
+                subprocess.run([*cli, "genotype", "--gdna", "--fq", d/"reads", "-i", d/"idx",
                                 "-o", d/"out", "-g", "A", "--fields", "4"], check=True)
                 with (d/"out/evapipe_calls.tsv").open() as f:
                     row = next(csv.DictReader(f, delimiter="\t"))

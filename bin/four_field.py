@@ -12,9 +12,17 @@ from functools import lru_cache
 from pathlib import Path
 
 from evapipe_reference import records
-from fragment_fit import convincing
-from final_review import annotate_genomic_linkage
+from linkage import annotate_genomic_linkage
 from phase_graph import components, genomic_exclusions
+
+
+def convincing(agree, disagree):
+    # Require the lower 95% Wilson bound to exceed an even split.
+    return (
+        agree >= 5
+        and agree >= 2 * disagree
+        and (agree - disagree) ** 2 > 3.8416 * (agree + disagree)
+    )
 
 
 def parent(name):
@@ -312,11 +320,13 @@ def infer(names, groups, classes, forbidden=None, phase=None, audit=None):
     if audit is not None:
         audit["reselected"] = int(initial[1] != winner)
     retained = []
-    for _, pair, other_hits, other_conflicts in pairs:
+    for score, pair, other_hits, other_conflicts in pairs:
         gain = weight(hits & other_conflicts)
         loss = weight(other_hits & conflicts)
         if not convincing(gain, loss):
             retained.append(pair)
+            if audit is not None:
+                audit.setdefault("alternatives", []).append((score, tuple(names[i] for i in pair)))
     decisions = []
     for slot, idx in enumerate(winner):
         if len(groups) == 1:
@@ -379,7 +389,8 @@ def refine_four(source, stage, tmp, args, scanner, metrics):
     links = defaultdict(lambda: defaultdict(Counter))
     classes = fragment_classes(probes, limit, args, tmp, scanner, evidence, links)
     status_by_gene = {}
-    with (stage / "four_field.tsv").open("w") as audit:
+    with (stage / "four_field.tsv").open("w") as audit, (stage / "alternative_calls.tsv").open("a") as alt:
+        other = csv.writer(alt, delimiter="\t", lineterminator="\n")
         print("gene", "coding_allele_1", "coding_allele_2", "genomic_records",
               "tested_pairs", "retained_pairs", "informative_fragments",
               "best_explained", "result", "retained_alleles", "intron_fragments", "covered_intron_markers", "indexed_intron_markers", "dosage_sites", "long_sites", "extended_sites", "phase_blocks", "phase_conflicts", "candidate_pairs", "reselected", sep="\t", file=audit)
@@ -412,6 +423,11 @@ def refine_four(source, stage, tmp, args, scanner, metrics):
                         row["allele_1"] = decision[0]
                         row["allele_2"] = decision[1] if len(decision) == 2 else ""
                         flag = "RESOLVED" if all(n.count(":") == 3 for n in decision) else "PARTIAL"
+            reported = {row["allele_1"], row["allele_2"]} - {""}
+            for score, pair in sorted(audit_info.get("alternatives", ()), key=lambda v: -v[0]):
+                if set(pair) != reported:
+                    other.writerow([row["sample"], gene, pair[0], pair[1] if len(pair) == 2 else "",
+                                    round(100 * score / observed, 3), "genomic"])
             status_by_gene[gene] = flag
             status = row["status"].split(";")
             if "PASS" in status:

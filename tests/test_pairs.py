@@ -18,18 +18,19 @@ class PairSearch(unittest.TestCase):
         size, real = ctypes.c_size_t, ctypes.c_double
         search.restype = real
         search.argtypes = [size, size, ctypes.c_void_p, ctypes.c_void_p,
-                           ctypes.c_void_p, real, ctypes.c_void_p, ctypes.c_void_p]
+                           ctypes.c_void_p, real, real, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         n, m = 17, 13
-        for penalty in (0.04, 0.65):
+        for penalty in (0.008, 0.13):
             for _ in range(40):
+                both = rng.uniform(0.8, 0.95)
                 profiles = [rng.choices(range(6), k=m) for _ in range(n)]
                 weights = [[0] + [rng.random() for _ in range(5)] for _ in range(m)]
-                prior = [rng.random() for _ in range(n)]
+                coverage = [rng.random() for _ in range(n)]
                 def score(pair):
                     i, j = pair
-                    return prior[i] + prior[j] + sum(
-                        5*w[a] if a == b else
-                        (4.35 if a and b else 5-penalty)*(w[a]+w[b])
+                    return (coverage[i] + coverage[j]) / 2 + sum(
+                        w[a] if a == b else
+                        (both if a and b else 1-penalty)*(w[a]+w[b])
                         for a, b, w in zip(profiles[i], profiles[j], weights)
                     )
                 pairs = itertools.combinations_with_replacement(range(n), 2)
@@ -39,10 +40,24 @@ class PairSearch(unittest.TestCase):
                                          for k, a in enumerate(p)))
                 for order in (range(n), reversed(range(n))):
                     result = (size * 2)()
-                    actual = search(n, m, ids, votes, (real*n)(*prior),
-                                    penalty, (size*n)(*order), result)
+                    actual = search(n, m, ids, votes, (real*n)(*coverage),
+                                    both, penalty, (size*n)(*order), (size*n)(), result)
                     self.assertAlmostEqual(actual, score(expected))
                     self.assertEqual(sorted(result), list(expected))
+
+    def test_completeness_changes_only_an_exact_tie(self):
+        search = ctypes.CDLL(str(ROOT / "bin/evapipe-pairfit.so")).evapipe_best_pair
+        size, real = ctypes.c_size_t, ctypes.c_double
+        search.restype = real
+        search.argtypes = [size, size, ctypes.c_void_p, ctypes.c_void_p,
+                           ctypes.c_void_p, real, real, ctypes.c_void_p,
+                           ctypes.c_void_p, ctypes.c_void_p]
+        for advantage, expected in [(0, 1), (1e-7, 0)]:
+            result = (size * 2)()
+            search(2, 1, (ctypes.c_uint64 * 2)(1, 1), (real * 2)(1, 1),
+                   (real * 2)(advantage, 0), .87, .13,
+                   (size * 2)(0, 1), (size * 2)(3, 0), result)
+            self.assertEqual(list(result), [expected, expected])
 
     def test_both_substitutions_must_work_with_the_new_partner(self):
         with tempfile.TemporaryDirectory() as tmp:

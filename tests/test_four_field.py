@@ -1,11 +1,11 @@
 import csv
-import hashlib
 import json
 import random
 import subprocess
 import sys
 import tempfile
 import unittest
+from fixture_reference import reference
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,10 +47,7 @@ class GenomicPairs(unittest.TestCase):
         sequences = [cds[:170] + flank[:42] + base + flank[43:] + cds[170:] for base in "AG"]
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            nuc, genomic = d / "nuc.fa", d / "gen.fa"
             idx, dest = d / "idx", d / "out"
-            nuc.write_text("".join(f">{n}\n{cds}\n" for n in names))
-            genomic.write_text("".join(f">{n}\n{s}\n" for n,s in zip(names, sequences)))
             fq1, fq2 = d / "R1", d / "R2"
             def run(*args, ok=True):
                 return subprocess.run([sys.executable, ROOT / "evapipe", *args],
@@ -60,27 +57,22 @@ class GenomicPairs(unittest.TestCase):
                     for i, (seq, quality) in enumerate(signals):
                         r1.write(f"@{i}/1\n{cds[:120]}\n+\n{'I'*120}\n")
                         r2.write(f"@{i}/2\n{seq}\n+\n{quality*len(seq)}\n")
-            cmd = ("genotype", "--fq", fq1, fq2, "-i", idx, "-o", dest,
+            cmd = ("genotype", "--gdna", "-1", fq1, "-2", fq2, "-i", idx, "-o", dest,
                    "-g", "A", "--calls-only", "-s", "unit")
             path = dest / "unit_evapipe_calls.tsv"
-            audit = dest / "unit_four_field.tsv"
-            run("index", nuc, "-o", idx)
+            archive = reference(d, [(n, cds, None) for n in names])
+            run("index", archive, "-o", idx)
             inputs([(sequences[0][165:265], "I")] * 20)
-            self.assertIn("NO_GENOMIC_REFERENCE", run(*cmd, "--fields", "4").stderr)
+            self.assertIn("NO_INTRON_CONTROLS", run(*cmd, "--filed", "4").stderr)
             self.assertEqual(table(path)[0]["allele_1"], "A*01:01:01")
-            run("index", nuc, "--genomic", genomic, "-o", idx)
-            self.assertIn("NO_INTRON_CONTROLS", run(*cmd, "--fields", "4").stderr)
-            annotation = d / "introns.tsv"
-            digest = hashlib.sha256(sequences[0].encode()).hexdigest()
-            annotation.write_text("allele\tsha256\tintrons_1based_inclusive\n"
-                                  f"{names[0]}\t{digest}\t171-265\n")
-            run("index", nuc, "--genomic", genomic, "--introns", annotation, "-o", idx)
-            genomic.unlink()
+            reference(d, [(n, s, (170, 265)) for n, s in zip(names, sequences)])
+            run("index", archive, "-o", idx)
+            archive.unlink()
+            (d / "hla.dat.zip").unlink()
             for which in (0, 1):
                 inputs([(sequences[which][165:265], "I")] * 20)
                 run(*cmd, "--fields", "4")
                 self.assertEqual(table(path)[0]["allele_1"], names[which])
-                self.assertEqual(table(audit)[0]["informative_fragments"], "20")
             inputs([(s[165:265], "I") for s in sequences] * 15)
             run(*cmd, "--fields", "4")
             row = table(path)[0]
@@ -89,13 +81,12 @@ class GenomicPairs(unittest.TestCase):
             self.assertFalse(row["coding_allele_2"])
             for read, quality in [(cds[80:180], "I"), (sequences[0][165:265], "!")]:
                 inputs([(read, quality)] * 30)
-                run(*cmd, "--fields", "4")
+                self.assertIn("LOW_INTRON_SUPPORT", run(*cmd, "--fields", "4").stderr)
                 self.assertEqual(table(path)[0]["allele_1"], "A*01:01:01")
-                self.assertEqual(table(audit)[0]["result"], "LOW_INTRON_SUPPORT")
             run(*cmd)
-            self.assertFalse(audit.exists())
-            self.assertNotIn("coding_allele_1", table(path)[0])
-            self.assertEqual(json.loads((dest/"unit_metrics.json").read_text())["fields"], 3)
+            self.assertEqual(table(path)[0]["coding_allele_1"], "A*01:01:01")
+            self.assertEqual(set(json.loads((dest/"unit_metrics.json").read_text())),
+                             {"version", "imgt_version", "total_seconds"})
             original = path.read_bytes()
             run(*cmd, "--fields", "3")
             self.assertEqual(path.read_bytes(), original)

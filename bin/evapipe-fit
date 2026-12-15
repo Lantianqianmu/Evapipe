@@ -1,256 +1,16 @@
 #!/usr/bin/env python3
-"""Fit diploid exon profiles and jointly select accessory DRB genotypes."""
+"""Fit the two chromosomes together from lane-merged 51-mer signatures."""
 
-import argparse
-import csv
-import ctypes
-import gzip
-import json
-import math
-import re
-import sys
-from array import array
 from collections import Counter
+import csv
+import json
 from pathlib import Path
 from statistics import median
+import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fragment_fit import refine_calls
-from final_review import ACCESSORY, linkage_flags, review
-
-
-def allele_key(label):
-    return tuple(int(n) for n in re.findall(r"\d+", label)), label
-
-
-def models(path):
-    with gzip.open(path, "rt") as inp:
-        gene, windows, rows = None, [], []
-        for line in inp:
-            name, raw = line.rstrip().split("\t")
-            if name.startswith("@"):
-                if gene:
-                    yield gene, windows, rows
-                gene = name[1:]
-                windows = raw.split()
-                rows = []
-            else:
-                rows.append((name, tuple(map(int, raw.split()))))
-        if gene:
-            yield gene, windows, rows
-
-
-def fit(gene, windows, rows, counts, valid, catalog, phase, sensitive=False):
-    sites = []
-    depths = []
-    blocks = set()
-    block_depth = {}
-    labels = []
-    measured = []
-    for i, col in enumerate(zip(*(row for name, row in rows))):
-        values = set(col) - {0}
-        approved = values & valid
-        # In heavily shared windows, unique rare variants cannot establish
-        # that a different, common paralog-shared allele is absent.
-        if not approved or sum(v in approved for v in col) < 0.6 * sum(
-            v != 0 for v in col
-        ):
-            continue
-        total = sum(counts[v] for v in approved)
-        depths.append(total)
-        exon, pos = map(int, windows[i].split("."))
-        region = (exon, pos // 25)
-        block_depth[region] = max(total, block_depth.get(region, 0))
-        if total < 2:
-            continue
-        blocks.add((exon, pos // 25))
-        if len(values) > 1:
-            sites.append(
-                (
-                    i,
-                    {v: counts[v] / total for v in approved if counts[v]},
-                    min(1, total / 15),
-                )
-            )
-            labels.append(windows[i])
-            measured.append(total)
-    typical = max(1, median(depths)) if depths else 1
-    sites = [
-        (i, frac, weight * min(1, math.sqrt(depth / typical)))
-        for (i, frac, weight), depth in zip(sites, measured)
-    ]
-    phase_sites = []
-    for (i, j), observations in phase.items():
-        total = sum(observations.values())
-        ordered = sorted(observations.values(), reverse=True)
-        if total >= 8 and len(ordered) >= 2 and ordered[1] >= max(2, 0.05 * total):
-            diversity = 1 - sum((n / total) ** 2 for n in ordered)
-            phase_sites.append((min(total, 50) * diversity, i, j, observations, total))
-    # Bound the effect of correlated fragments from the same amplicon.
-    selected = []
-    used = Counter()
-    for _, i, j, obs, total in sorted(phase_sites, key=lambda r: (-r[0], r[1], r[2])):
-        if used[i] >= 2 or used[j] >= 2:
-            continue
-        selected.append(
-            ((i, j), {pair: n / total for pair, n in obs.items()}, min(1, total / 20))
-        )
-        used[i] += 1
-        used[j] += 1
-        if len(selected) >= 16:
-            break
-    phase_scale = min(1.0, 0.25 * sum(s[2] for s in sites) / max(1, len(selected)))
-    for pair, frac, weight in selected:
-        sites.append((pair, frac, phase_scale * weight))
-        labels.append(windows[pair[0]])
-    info = dict(
-        gene=gene,
-        depth=round(median(depths), 2) if depths else 0,
-        peak=max(depths, default=0),
-        blocks=len(blocks),
-        informative_windows=len(sites) - len(selected),
-        phase_pairs=len(selected),
-    )
-    coverage = sorted(block_depth.values())
-    info.update(
-        single=[],
-        double=[],
-        alternatives=[],
-        gain=0,
-        second_blocks=0,
-        minor_fraction=0,
-        upper_quartile_depth=coverage[(len(coverage) - 1) * 3 // 4] if coverage else 0,
-    )
-    info.update(single_score=0.0, double_score=0.0)
-    if len(blocks) < 3 or not sites:
-        if len(blocks) >= 3 and len({name for name, row in rows}) == 1:
-            name = rows[0][0]
-            info.update(
-                single=[name],
-                double=[name],
-                alternatives=[[name]],
-                single_score=100.0,
-                double_score=100.0,
-            )
-        return info
-    profiles = {}
-    for name, row in rows:
-        pat = tuple(
-            row[i]
-            if isinstance(i, int)
-            else ((row[i[0]] << 32) | row[i[1]] if row[i[0]] and row[i[1]] else 0)
-            for i, _, _ in sites
-        )
-        profiles.setdefault(pat, []).append(name)
-    pats = list(profiles)
-    # Opportunity weights cap the influence of high-depth PCR-amplified exons.
-    # A measured zero has no support. Unknown sequence receives no affirmative evidence.
-    scale = math.sqrt if sensitive else float
-    votes = [
-        tuple(scale(frac.get(v, 0)) * weight for v, (_, frac, weight) in zip(p, sites))
-        for p in pats
-    ]
-    singles = [sum(s) for s in votes]
-
-    # Catalog multiplicity is a weak prior for recurrent haplotypes, never read support.
-    def name_order(name):
-        return -catalog.get(name, 0), allele_key(name)
-
-    prior = [
-        math.log1p(max(catalog.get(name, 0) for name in profiles[p])) for p in pats
-    ]
-    native = ctypes.CDLL(str(Path(__file__).with_name("evapipe-pairfit.so")))
-    n_patterns = len(pats)
-    n_sites = len(sites)
-    flat_patterns = array("Q", (value for pat in pats for value in pat))
-    flat_votes = array("d", (value for row in votes for value in row))
-    native_prior = array("d", prior)
-    def rank(i):
-        return (-(5 * singles[i] + 2 * prior[i]),
-                allele_key(min(profiles[pats[i]], key=allele_key)), pats[i])
-
-    top = sorted(range(n_patterns), key=rank)
-    order = (ctypes.c_size_t * n_patterns)(*top)
-    best = (ctypes.c_size_t * 2)()
-    search = native.evapipe_best_pair
-    search.argtypes = [
-        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(ctypes.c_size_t),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    search.restype = ctypes.c_double
-    score = search(
-        n_patterns, n_sites, flat_patterns.buffer_info()[0],
-        flat_votes.buffer_info()[0], native_prior.buffer_info()[0],
-        0.65 if sensitive else 0.04, order, best,
-    )
-    a, b = best
-
-    def names(i):
-        return sorted(set(profiles[pats[i]]), key=name_order)
-
-    # The representative is explicit; the accompanying alternatives carry the
-    # resolution ambiguity and never consume additional chromosome slots.
-    sa, sb = names(a), names(b)
-    info["single"] = names(top[0])
-    distinct = []
-    supports = [0, 0]
-    for idx, (x, y, u, v) in enumerate(zip(votes[a], votes[b], pats[a], pats[b])):
-        if u and v and u != v:
-            supports[0] += x
-            supports[1] += y
-            if min(x, y) > 0.035:
-                ex, pos = map(int, labels[idx].split("."))
-                distinct.append((ex, pos // 25))
-    gain = score - prior[a] - prior[b] - 5 * singles[top[0]]
-    info.update(
-        double=[sa[0], sb[0]],
-        alternatives=[sa, sb],
-        gain=round(gain, 4),
-        minor_fraction=round(min(supports) / max(0.00001, sum(supports)), 4),
-        second_blocks=len(set(distinct)),
-    )
-    if a == b or gain < 0.45 or not distinct:
-        info.update(double=[info["single"][0]], alternatives=[info["single"]])
-    total_vote = sum(w for _, _, w in sites)
-    info["single_score"] = round(100 * singles[top[0]] / total_vote, 3)
-    info["double_score"] = (
-        round(
-            100
-            * sum(
-                x if u == v else x + y
-                for x, y, u, v in zip(votes[a], votes[b], pats[a], pats[b])
-            )
-            / total_vote,
-            3,
-        )
-        if len(info["double"]) == 2
-        else info["single_score"]
-    )
-    if not sensitive:
-        lookup = {}
-        for i, pat in enumerate(pats):
-            for n in profiles[pat]:
-                lookup.setdefault(n, []).append(i)
-
-        def evaluate(chosen):
-            strongest = -1
-            groups = None
-            for p in lookup[chosen[0]]:
-                for q in lookup[chosen[-1]] if len(chosen) == 2 else [p]:
-                    explained = sum(
-                        x if u == v else x + y
-                        for x, y, u, v in zip(votes[p], votes[q], pats[p], pats[q])
-                    )
-                    if explained > strongest:
-                        strongest = explained
-                        groups = (
-                            [names(p)] if len(chosen) == 1 else [names(p), names(q)]
-                        )
-            return round(100 * strongest / total_vote, 3), groups
-
-        info["evaluate"] = evaluate
-    return info
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from linkage import ACCESSORY, annotate_genomic_linkage, linkage_flags
+from joint_fit import decide, frequencies, local_candidates, masks, profiles, search, signatures
 
 
 def accessory(results):
@@ -292,175 +52,110 @@ def accessory(results):
     return calls, flags
 
 
-def run(index, files, out, sample, genes):
-    counts, metrics, links = Counter(), Counter(), Counter()
-    has_signatures = False
-    for f in files:
-        with Path(f).open() as src:
-            for line in src:
-                if line.startswith("%"):
-                    has_signatures = True
-                    continue
-                key, v = line.split()
-                if key.startswith("#"):
-                    metrics[key[1:]] += int(v)
-                elif key.startswith("@"):
-                    a, b = map(int, key[1:].split(","))
-                    links[a, b] += int(v)
-                else:
-                    counts[int(key)] += int(v)
-    with (index / "markers.tsv").open() as src:
-        owner = {int(v): g for _, g, v, _ in (line.split() for line in src)}
-    valid = set(owner)
-    with (index / "phase.tsv").open() as f:
-        position = {int(k): int(v) for k, v in (line.split() for line in f)}
-    phase = {}
-    for (a, b), n in links.items():
-        group = phase.setdefault(owner[a], {})
-        key = position[a], position[b]
-        group.setdefault(key, {})[(a << 32) | b] = n
-    with (index / "catalog.tsv").open() as src:
-        catalog = {a: int(n) for a, n in (line.split() for line in src)}
-    needed = set(genes)
-    if needed.intersection(ACCESSORY):
-        needed.update((*ACCESSORY, "DRB1"))
-    panel = {g: (w, rows) for g, w, rows in models(index / "profiles.tsv.gz")}
-    # Related loci remain competitors even in single-gene reporting mode.
-    if has_signatures:
-        needed.update(panel)
+def fit(labels, records, evidence, freq, shared):
+    counts = Counter()
+    for ids,n in evidence.items():
+        for k in ids:
+            counts[k] += n
+    rows, depths = local_candidates(labels, records, counts, shared)
+    votes = masks(rows, evidence)
+    if not votes or sum(votes.values()) < 5:
+        return None
+    score,a,b,s,support,ties = search(rows,votes)
+    singles = [(i,i) for i,v in enumerate(support) if v == support[s]]
+    single = decide(rows,singles,freq)
+    double = decide(rows,[*ties,(a,b)],freq,len(ties)==65536) if a!=b else single
 
-    def estimate(sensitive):
-        return {
-            g: fit(g, w, rows, counts, valid, catalog, phase.get(g, {}), sensitive)
-            for g, (w, rows) in panel.items()
-            if g in needed
-        }
+    def result(decision, explained):
+        (x,y),alternatives,flags = decision
+        names = list(dict.fromkeys((rows[x][0],rows[y][0])))
+        unique = (0,0)
+        if len(names)==2:
+            # Restrict reported counts to physically observed discriminators
+            # on both reference records. Projected background is never unique evidence.
+            left,right = rows[x][1],rows[y][1]
+            diff = [(a,b) for a,b in zip(left,right) if a and b and a!=b]
+            only_left = {a for a,b in diff} - set(right) - set(rows[y][2])
+            only_right = {b for a,b in diff} - set(left) - set(rows[x][2])
+            left_all = set(left).union(rows[x][2])
+            right_all = set(right).union(rows[y][2])
+            u = v = 0
+            for ids,n in evidence.items():
+                if not only_left.isdisjoint(ids) and left_all.issuperset(ids):
+                    u += n
+                if not only_right.isdisjoint(ids) and right_all.issuperset(ids):
+                    v += n
+            unique = u,v
+        return names,unique,round(100*explained/sum(evidence.values()),3),alternatives,flags
 
-    results = estimate(False)
-    extra, flags = accessory(results) if needed.intersection(ACCESSORY) else ([], [])
-    primary = {
-        g: (
-            [n for n in extra if n.startswith(g + "*")]
-            if g in ACCESSORY
-            else r["double"]
-        )
-        for g, r in results.items()
-    }
-    (out / "fragment_evidence.tsv").write_text(
-        "gene\tallele_a\tallele_b\tfixed_partner\tfragments_a\tfragments_b\tuninformative\n"
-    )
-    refinements, ambiguities = {}, {}
-    if has_signatures:
-        sensitive = estimate(True)
-        refinements, ambiguities = refine_calls(
-            index, panel, primary, sensitive, counts, catalog, files, out, metrics
-        )
-        from combination_fit import rerank
-        rerank(index, panel, results, primary, sensitive, refinements, ambiguities,
-               files, out, metrics, phase)
-
-    for g in results:
-        w, rows = panel[g]
-        signal = {label.split(".")[0] for label, col in
-                  zip(w, zip(*(row for _, row in rows)))
-                  if sum(counts[v] for v in set(col) if v) >= 5}
-        metrics["signal_exons." + g] = ",".join(sorted(signal, key=int))
-        sites = [metrics.pop(k) for k in list(metrics) if k.startswith("intron_marker." + g + ".")]
-        metrics["indexed_intron_markers." + g] = len(sites)
-        metrics["covered_intron_markers." + g] = sum(n >= 5 for n in sites)
-    refinements, final, unique = review(index, panel, primary, refinements,
-                                        files, out, metrics)
-    linkage = linkage_flags(final.get("DRB1", []),
-                            {g: final[g] for g in ACCESSORY if g in final})
-    columns = [
-        "sample",
-        "gene",
-        "allele_1",
-        "allele_2",
-        "score",
-        "assigned_fragments",
-        "covered_blocks",
-        "phase_pairs",
-        "minor_fraction",
-        "status",
-        "alternatives_1",
-        "alternatives_2",
-        "unique_reads_1",
-        "unique_reads_2",
-    ]
-    with (out / "calls.tsv").open("w") as f:
-        writer = csv.DictWriter(f, columns, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
-        for g in genes:
-            r = results[g]
-            chosen = (
-                [a for a in extra if a.startswith(g + "*")]
-                if g in ACCESSORY
-                else r["double"]
-            )
-            single = g in ACCESSORY and len(chosen) == 1
-            alternatives = (
-                ([r["single"]] if single else r["alternatives"]) if chosen else []
-            )
-            status = []
-            report_score = r["single_score" if single else "double_score"]
-            minor_fraction = r["minor_fraction"]
-            if g in refinements:
-                chosen, counts_pair, tags = refinements[g]
-                status.extend(tags)
-                if chosen and chosen != primary[g] and "evaluate" in r:
-                    report_score, alternatives = r["evaluate"](chosen)
-                elif not chosen:
-                    alternatives = []
-                if len(chosen) == 2 and counts_pair and sum(counts_pair):
-                    minor_fraction = round(min(counts_pair) / sum(counts_pair), 4)
-            if chosen:
-                alternatives = [
-                    list(dict.fromkeys([name, *ambiguities.get((g, name), ()), *group]))
-                    for name, group in zip(chosen, alternatives)
-                ]
-            if not chosen:
-                status.append(
-                    "NO_CALL" if g not in ACCESSORY else "ABSENT_OR_UNRESOLVED"
-                )
-            if any(len(group) > 1 for group in alternatives):
-                status.append("AMBIGUOUS_TYPE")
-            if chosen and not r["informative_windows"]:
-                status.append("REFERENCE_ONLY")
-            if g in ACCESSORY:
-                status.extend(flags)
-            if g in linkage:
-                status.append(linkage[g])
-            writer.writerow(
-                dict(
-                    unique_reads_1=unique[g][0] if g in unique else "",
-                    unique_reads_2=unique[g][1] if g in unique else "",
-                    sample=sample,
-                    gene=g,
-                    allele_1=chosen[0] if chosen else "",
-                    allele_2=chosen[1] if len(chosen) > 1 else "",
-                    score=report_score if chosen else "",
-                    assigned_fragments=metrics["assigned." + g],
-                    covered_blocks=r["blocks"],
-                    phase_pairs=r["phase_pairs"],
-                    minor_fraction=minor_fraction if len(chosen) == 2 else "",
-                    status=";".join(status) or "PASS",
-                    alternatives_1=",".join(alternatives[0]) if alternatives else "",
-                    alternatives_2=",".join(alternatives[1])
-                    if len(alternatives) > 1
-                    else "",
-                )
-            )
-    return metrics
+    one = result(single,support[s])
+    two = result(double,score)
+    u,v = two[1]
+    return dict(single=one[0],double=two[0],one=one,two=two,depth=median(depths),
+                upper_quartile_depth=depths[3*len(depths)//4],peak=depths[-1],
+                blocks=sum(d>=4 for d in depths),second_blocks=int(min(u,v)>=5),
+                minor_fraction=min(u,v)/max(1,u+v))
 
 
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("index", type=Path)
-    ap.add_argument("out", type=Path)
-    ap.add_argument("sample")
-    ap.add_argument("genes")
-    ap.add_argument("counts", nargs="+")
-    a = ap.parse_args()
-    metrics = run(a.index, a.counts, a.out, a.sample, a.genes.split(","))
-    (a.out / "metrics.json").write_text(json.dumps(metrics) + "\n")
+def run(index, out, sample, genes, mode, freq, files):
+    evidence, metrics = signatures(files)
+    results = {}
+    introns = set(map(int,(index/"introns.tsv").read_text().split())) if mode=="gdna" else set()
+    with (index/(mode+".masks")).open() as src:
+        shared = {i for i,m in enumerate(src) if int(m).bit_count()>1}
+    wanted = set(genes)
+    if wanted.intersection(ACCESSORY):
+        wanted.update((*ACCESSORY,"DRB1"))
+    for gene,labels,records in profiles(index/(mode+".profiles.gz")):
+        if gene not in wanted:
+            continue
+        controls = introns.intersection(k for _,row,extra in records for k in (*row,*extra))
+        seen = Counter()
+        for ids,n in evidence[gene].items():
+            hits = controls.intersection(ids)
+            if hits:
+                metrics["intron_fragments."+gene] += n
+                for k in hits:
+                    seen[k] += n
+        metrics["indexed_intron_markers."+gene] = len(controls)
+        metrics["covered_intron_markers."+gene] = sum(n>=5 for n in seen.values())
+        r = fit(labels,records,evidence[gene],freq,shared) if evidence[gene] else None
+        if r:
+            results[gene] = r
+
+    accessory_calls, flags = accessory(results)
+    calls, alternatives = {}, []
+    for gene in wanted:
+        r = results.get(gene)
+        selected = r and r["two"]
+        if gene in ACCESSORY:
+            present = [a for a in accessory_calls if a.startswith(gene+"*")]
+            selected = r and present and r["two" if len(present)==2 else "one"]
+        names,unique,score,others,tags = selected or ([],(0,0),0,{},[])
+        if gene in ACCESSORY:
+            tags = tags + flags
+        calls[gene] = dict(sample=sample,gene=gene,allele_1=names[0] if names else "",
+                           allele_2=names[1] if len(names)==2 else "",score=score,
+                           unique_reads_1=unique[0] if len(names)==2 else "",
+                           unique_reads_2=unique[1] if len(names)==2 else "",
+                           status=";".join(tags) or "PASS")
+        if gene in genes:
+            for pair,basis in others.items():
+                alternatives.append([sample,gene,pair[0],pair[1] if len(pair)>1 else "",score,basis])
+    annotate_genomic_linkage(list(calls.values()),[])
+    fields = "sample gene allele_1 allele_2 score unique_reads_1 unique_reads_2 status".split()
+    for path,group in [("calls.tsv",genes),("marker_evidence.tsv",sorted(calls))]:
+        with (out/path).open("w") as dst:
+            writer = csv.DictWriter(dst,fields,delimiter="\t",lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(calls[g] for g in group)
+    with (out/"alternative_calls.tsv").open("w") as dst:
+        writer = csv.writer(dst,delimiter="\t",lineterminator="\n")
+        writer.writerow("sample gene allele_1 allele_2 score basis".split())
+        writer.writerows(sorted(alternatives))
+    (out/"metrics.json").write_text(json.dumps(metrics))
+
+
+if __name__=="__main__":
+    index, out, sample, genes, mode, path, *files = sys.argv[1:]
+    run(Path(index),Path(out),sample,genes.split(","),mode,frequencies(path),files)

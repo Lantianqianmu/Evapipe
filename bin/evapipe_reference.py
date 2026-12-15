@@ -5,20 +5,26 @@ import hashlib
 import json
 import re
 import shutil
+from http.client import IncompleteRead
+from zipfile import BadZipFile, ZipFile
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
-LATEST = "https://api.github.com/repos/ANHIG/IMGTHLA/commits/Latest"
+COMMITS = "https://api.github.com/repos/ANHIG/IMGTHLA/commits/"
 RAW = "https://raw.githubusercontent.com/ANHIG/IMGTHLA"
 FASTA = "hla_nuc.fasta"
 VERSION_FILE = "release_version.txt"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?"
-# Verified against the upstream FASTA at the pinned commit, including the bytes
-# used by legacy Evapipe indexes.
+GENOMIC = "hla_gen.fasta.zip"
+ANNOTATIONS = "hla.dat.zip"
+# Official release files may be distributed without the release metadata.
 KNOWN_RELEASES = {
-    "892f8b2ff4a553e993ec78b2cc3ac89e63934b3a2e4895748d5777fb39863c36": (
-        "3.66.0",
-        "d972ae287948dc2e5468a40ff3b3d27227541189",
-    ),
+    digest: ("3.66.0", "b2055ea33ef464781b9e8ecab20b275b6704f878")
+    for digest in (
+        "509dd60b30666e70b217ec499f10d27a575427c5015da601e0ac5269182840fd",
+        "60620c7ea1878add5eb413c69c16d936c63b5317fa268d3f613373674cd9ad55",
+        "892f8b2ff4a553e993ec78b2cc3ac89e63934b3a2e4895748d5777fb39863c36",
+    )
 }
 
 
@@ -35,23 +41,74 @@ def parse_version(metadata):
     return match[1] if match else None
 
 
-def download_reference(out):
-    with urlopen(LATEST, timeout=60) as response:
-        commit = json.load(response).get("sha", "")
+def download(url, dest):
+    for attempt in range(3):
+        try:
+            with urlopen(url, timeout=45) as src, dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+                expected = getattr(src, "headers", {}).get("Content-Length")
+                if expected and dst.tell() != int(expected):
+                    raise ConnectionError(f"incomplete download of {dest.name}")
+            if dest.suffix == ".zip":
+                with ZipFile(dest) as archive:
+                    if archive.testzip():
+                        raise BadZipFile(f"damaged download of {dest.name}")
+            return dest
+        except HTTPError as exc:
+            if exc.code < 500 or attempt == 2:
+                raise
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, BadZipFile):
+            if attempt == 2:
+                raise
+
+
+def download_reference(out, version=None):
+    ref = version.replace(".", "") if version else "Latest"
+    info = download(COMMITS + ref, out / "commit.json")
+    commit = json.loads(info.read_bytes()).get("sha", "")
+    info.unlink()
     if not re.fullmatch("[0-9a-f]{40}", commit):
-        raise ValueError("IPD-IMGT/HLA Latest returned an invalid commit")
+        raise ValueError("invalid IPD-IMGT/HLA commit")
     base = f"{RAW}/{commit}"
-    with urlopen(f"{base}/{VERSION_FILE}", timeout=60) as response:
-        metadata = response.read()
-    version = parse_version(metadata.decode("utf-8"))
-    if not version:
-        raise ValueError("cannot identify the downloaded IPD-IMGT/HLA release version")
-    fasta = out / FASTA
-    url = f"{base}/{FASTA}"
-    with urlopen(url, timeout=60) as response, fasta.open("wb") as stream:
-        shutil.copyfileobj(response, stream)
-    (out / VERSION_FILE).write_bytes(metadata)
-    return fasta, dict(imgt_version=version, imgt_commit=commit, url=url)
+    metadata = download(f"{base}/{VERSION_FILE}", out / VERSION_FILE)
+    release = parse_version(metadata.read_text())
+    if not release or version and version != release:
+        raise ValueError(f"expected IPD-IMGT/HLA {ref}, received {release}")
+    return release, commit
+
+
+def fetch(out, name, commit):
+    url = f"{RAW}/{commit}/{name}"
+    return download(url, out / name)
+
+
+def reference_files(out, archive, version):
+    """Resolve genomic FASTA, coding FASTA and feature table from one release."""
+    local = local_release(archive, checksum(archive)) if archive else {}
+    known = local.get("imgt_version")
+    if version and known and version != known:
+        raise ValueError("requested version conflicts with the genomic archive")
+    paths = []
+    for name in (FASTA, ANNOTATIONS):
+        path = archive.with_name(name) if archive else None
+        if known and path.is_file() and local_release(path, checksum(path)).get("imgt_version") == known:
+            paths.append(path)
+        else:
+            paths.append(None)
+    if known and all(paths):
+        return *paths, archive, local
+    commit = local.get("imgt_commit")
+    if not commit:
+        version, commit = download_reference(out, known or version)
+    if not archive:
+        archive = fetch(out, GENOMIC, commit)
+    elif not known:
+        sums = fetch(out, "md5checksum.txt", commit).read_text()
+        if f"MD5 ({GENOMIC}) = {checksum(archive, 'md5')}" not in sums:
+            raise ValueError("archive does not match this release. Specify its --imgt-version")
+    coding = paths[0] or fetch(out, FASTA, commit)
+    dat = paths[1] or fetch(out, ANNOTATIONS, commit)
+    return coding, dat, archive, dict(imgt_version=known or version, imgt_commit=commit)
 
 
 def local_release(path, sha256):
@@ -86,50 +143,17 @@ def local_release(path, sha256):
         except (UnicodeError, ValueError):
             return {}
         if isinstance(manifest, dict) and manifest.get("imgt_version") == version:
-            download = manifest.get("download")
-            if (
-                isinstance(download, dict)
-                and download.get("fasta") == path.name
-                and download.get("sha256") == sha256
-            ):
+            genome = manifest.get("genomic", {})
+            hashes = {item["name"]: item["sha256"] for item in manifest.get("inputs", [])}
+            hashes[GENOMIC] = genome.get("sha256")
+            hashes[ANNOTATIONS] = genome.get("intron_annotations")
+            if hashes.get(path.name) == sha256:
                 provenance = dict(imgt_version=version)
                 commit = manifest.get("imgt_commit")
                 if isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit):
                     provenance["imgt_commit"] = commit
                 return provenance
     return {}
-
-
-def reference_release(inputs):
-    primary = [entry for entry in inputs if not entry.get("decoy")]
-    if not primary:
-        return dict(imgt_version="unknown")
-    releases = [
-        KNOWN_RELEASES.get(entry.get("sha256"), (None, None))
-        for entry in primary
-    ]
-    versions = {
-        entry.get("imgt_version", inferred[0])
-        for entry, inferred in zip(primary, releases)
-    }
-    commits = {
-        entry.get("imgt_commit", inferred[1])
-        for entry, inferred in zip(primary, releases)
-    }
-    version = next(iter(versions)) if len(versions) == 1 else None
-    commit = next(iter(commits)) if len(commits) == 1 else None
-    provenance = dict(imgt_version=version or "unknown")
-    if commit:
-        provenance["imgt_commit"] = commit
-    return provenance
-
-
-def download_genomic(out, commit):
-    name = "hla_gen.fasta.zip"
-    url = f"{RAW}/{commit}/{name}"
-    with urlopen(url, timeout=90) as response, (out / name).open("wb") as stream:
-        shutil.copyfileobj(response, stream)
-    return out / name, url
 
 
 NAME = re.compile(
