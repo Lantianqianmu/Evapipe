@@ -21,9 +21,11 @@ evapipe index hla_gen.fasta.zip -o index_folder
 evapipe index --imgt-version 3.66.0 -o index_folder
 ```
 
-Use either a local genomic archive or a release number. Omit both to download the latest release. One index contains both sequence models. Rebuild older indexes. For gDNA every valid 51-base window of the supplied continuous genomic sequence is indexed, including UTRs, complete introns, exon boundaries and the first and last possible windows. For cDNA every valid window of the supplied spliced coding sequence is indexed. Both use a one-base step. A gap, unknown base or unsequenced genomic join breaks a window. The index manifest records the number of verified starts, distinct canonical words and marker classes in each model.
-
-The genomic archive alone does not provide the coding records and annotated boundaries. Evapipe reuses matching `hla_nuc.fasta` and `hla.dat.zip` beside the archive or downloads the missing files from the same release over HTTPS. For offline indexing keep all three files together with the official `release_version.txt` and `md5checksum.txt`. Evapipe also recognizes the original 3.66.0 files by SHA-256. For an unrecognized older archive without metadata, supply its `--imgt-version` so Evapipe can verify it against the release. Keep the resulting index directory together. Genotyping works offline.
+| Parameter | Meaning |
+|---|---|
+| `hla_gen.fasta.zip` | Optional path to the genomic archive. [Download it from IPD-IMGT/HLA](https://github.com/ANHIG/IMGTHLA/blob/Latest/hla_gen.fasta.zip). |
+| `--imgt-version` | IMGT release to download. Omit both the archive and version to download the latest release. |
+| `-o`, `--output-dir` | Required directory for the generated index. |
 
 ## Genotype FASTQ reads
 
