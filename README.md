@@ -27,6 +27,7 @@ conda install evapipe
 evapipe index hla_gen.fasta.zip -o index_folder
 evapipe index --imgt-version 3.66.0 -o index_folder
 ```
+Run `evapipe -v` to confirm installation.
 
 | Parameter | Meaning |
 |---|---|
