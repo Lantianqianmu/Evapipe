@@ -18,7 +18,7 @@ The [Makefile](Makefile) builds the k-mer scanner from [markers.cpp](src/markers
 ### Install from conda
 Another option is to install from conda:
 ```bash
-conda install evapipe
+conda install -c bioconda evapipe
 ```
 Run `evapipe -v` to confirm installation.
 
