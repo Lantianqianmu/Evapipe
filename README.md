@@ -4,6 +4,7 @@ Evapipe calls HLA alleles from fragmented genomic DNA amplicons or spliced cDNA.
 
 ## System requirements and installation
 
+### Build from source
 Use Linux x86-64 with Python 3.11 or newer, Make, a C++17 compiler and zlib development headers. From the repository root run `make` and add the checkout to your PATH.
 
 ```bash
@@ -13,6 +14,12 @@ evapipe -v
 ```
 
 The [Makefile](Makefile) builds the k-mer scanner from [markers.cpp](src/markers.cpp), [dense.hpp](src/dense.hpp) and [genomic.hpp](src/genomic.hpp), and the joint diploid search library from [signatures.cpp](src/signatures.cpp). Run `make test` to check the installation. A [Conda recipe](recipe/recipe.yaml) is included. Evapipe uses the [MIT license](LICENSE). Obtain the reference separately from [IPD-IMGT/HLA](https://github.com/ANHIG/IMGTHLA).
+
+### Install from conda
+Another option is to install from conda:
+```bash
+conda install evapipe
+```
 
 ## Build a reference index
 
